@@ -1144,6 +1144,11 @@ class MeshAdapter(BasePlatformAdapter):
             # grows on the disk that is already failing. Abandon loudly instead:
             # fall through to the normal compose/enqueue path for exactly the
             # same rows, with the marker pinned to full_text=lost.
+            # The abandonment digest is a status update on rows already
+            # delivered, not a re-delivery. Suppressing it as a duplicate would
+            # leave the reader holding ``unavailable`` forever on text that is
+            # now gone. Delivering the same ``n`` and leaving later arrivals for
+            # the next normal flush is what makes every row's marker true.
             abandoned = True
             limit = n
         if self._coalesce is None:

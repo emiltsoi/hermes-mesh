@@ -561,3 +561,80 @@ def test_t17_reading_the_health_surface_creates_no_categories():
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _seed_generation(arch_dir, stem, stamp, age_days):
+    """Write one rotated-generation file for `stem` and set its mtime `age_days` back."""
+    name = f"{stem}.{stamp}.jsonl"
+    path = os.path.join(arch_dir, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": stamp, "body": "s" * 60}) + "\n")
+    t = time.time() - age_days * 86400
+    os.utime(path, (t, t))
+    return name
+
+
+def test_t18a_pruner_records_cap_exceeded_once_when_every_excess_is_young(tmp_path):
+    """T18 arm A — the pruner's WRITER, exercised directly (T14 only proved the
+    counter's plumbing reaches the health payload): with
+    ARCHIVE_MAX_GENERATIONS + 2 rotated generations ALL inside the 30-day floor,
+    _prune_generations must record archive/cap-exceeded exactly once and delete
+    nothing — the floor outranks the cap, so the cap is exceeded on purpose."""
+    import hermes_mesh.coalesce as _coalesce_mod
+    from hermes_mesh.common import get_metrics
+
+    c = _coalescer(tmp_path)
+    archive = c._archive_path("kore")
+    arch_dir = os.path.dirname(archive)
+    stem = os.path.basename(archive)[: -len(".jsonl")]
+
+    seeded = [
+        _seed_generation(arch_dir, stem, f"202611{i}T000000", age)
+        for i, age in enumerate((0.5, 1, 2, 3, 4))
+    ]
+    assert len(seeded) == _coalesce_mod.ARCHIVE_MAX_GENERATIONS + 2
+
+    # The accumulator is a module global with no reset, so only a delta is
+    # stable under collection order.
+    before = get_metrics().get("archive", {}).get("cap-exceeded", 0)
+    c._prune_generations(arch_dir, stem)
+
+    assert get_metrics()["archive"]["cap-exceeded"] - before == 1
+    assert sorted(os.listdir(arch_dir)) == sorted(seeded)     # nothing was deleted
+
+
+def test_t18b_pruner_records_pruned_not_cap_exceeded_when_the_excess_is_old(tmp_path):
+    """T18 arm B — same over-cap pressure, but the excess generations are past
+    the floor: _prune_generations deletes exactly the oldest excess, records
+    each deletion as archive/pruned, and never touches cap-exceeded."""
+    import hermes_mesh.coalesce as _coalesce_mod
+    from hermes_mesh.common import get_metrics
+
+    c = _coalescer(tmp_path)
+    archive = c._archive_path("kore")
+    arch_dir = os.path.dirname(archive)
+    stem = os.path.basename(archive)[: -len(".jsonl")]
+
+    excess = 2
+    old_names = [
+        _seed_generation(arch_dir, stem, f"202001{i}T000000", 31 + i)
+        for i in range(excess)
+    ]
+    young_names = [
+        _seed_generation(arch_dir, stem, f"202611{i}T000000", 1 + i)
+        for i in range(_coalesce_mod.ARCHIVE_MAX_GENERATIONS)
+    ]
+
+    # The accumulator is a module global with no reset, so only a delta is
+    # stable under collection order.
+    metrics = get_metrics().get("archive", {})
+    before_pruned = metrics.get("pruned", 0)
+    before_cap = metrics.get("cap-exceeded", 0)
+    c._prune_generations(arch_dir, stem)
+
+    after = get_metrics()["archive"]
+    assert after["pruned"] - before_pruned == excess          # each deletion recorded
+    assert after.get("cap-exceeded", 0) - before_cap == 0     # the floor was never hit
+    assert set(os.listdir(arch_dir)) == set(young_names)      # exactly the old excess is gone
+    for name in old_names:
+        assert name not in os.listdir(arch_dir)
