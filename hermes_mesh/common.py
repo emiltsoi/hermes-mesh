@@ -98,18 +98,34 @@ def record_metric(category: str, name: str, value: int = 1) -> None:
 
 
 def get_metrics() -> dict[str, dict[str, Any]]:
-    """Return a copy of all recorded metrics."""
+    """Return a copy of all recorded metrics.
+
+    Category and counter names are permanent: the map is append-only, so a
+    misspelled name stays visible forever — deliberately, because a filter
+    would hide both the typo and any counter not yet enumerated.
+    """
     return {k: dict(v) for k, v in _METRICS.items()}
 
 
 def get_metrics_summary() -> dict[str, Any]:
-    """Return the canonical mesh health counters."""
+    """Return the canonical mesh health counters.
+
+    ``metrics_by_category`` carries the FULL recorded map — every category,
+    including ``archive`` and ``outbox`` — alongside the fixed six counters,
+    which are unchanged for existing readers. Without it the health payload
+    surfaced only the six: an ``archive`` counter like ``cap-exceeded`` was
+    incremented and read by nothing, which is indistinguishable from a
+    healthy system.
+    """
+    send = _METRICS.get("send", {})
+    receive = _METRICS.get("receive", {})
     return {
-        "mesh_send_total": _METRICS["send"].get("total", 0),
-        "mesh_send_failed": _METRICS["send"].get("failed", 0),
-        "mesh_receive_total": _METRICS["receive"].get("total", 0),
-        "mesh_receive_unauthorized": _METRICS["receive"].get("unauthorized", 0),
-        "mesh_receive_rate_limited": _METRICS["receive"].get("rate_limited", 0),
-        "mesh_receive_duplicate": _METRICS["receive"].get("duplicate", 0),
-        "last_event_time": _METRICS_TIMES,
+        "mesh_send_total": send.get("total", 0),
+        "mesh_send_failed": send.get("failed", 0),
+        "mesh_receive_total": receive.get("total", 0),
+        "mesh_receive_unauthorized": receive.get("unauthorized", 0),
+        "mesh_receive_rate_limited": receive.get("rate_limited", 0),
+        "mesh_receive_duplicate": receive.get("duplicate", 0),
+        "last_event_time": dict(_METRICS_TIMES),
+        "metrics_by_category": get_metrics(),
     }

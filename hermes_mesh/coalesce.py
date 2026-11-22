@@ -38,6 +38,45 @@ DEFAULT_WINDOW_SECONDS = 600      # how long informational traffic waits for com
 DEFAULT_MAX_ITEMS = 25            # a digest never grows past this; the rest stays on disk
 DEFAULT_PREVIEW_CHARS = 700       # per item in the digest body
 
+ARCHIVE_MAX_BYTES = 16 * 1024 * 1024    # rotate the live archive once it passes this size
+# ARCHIVE_MAX_AGE_SECONDS is deliberately BOTH the rotation trigger below and the
+# prune floor in _prune_generations — do not "simplify" the two uses apart. A file's
+# mtime is its last append, so a rotated generation's mtime is the write time of its
+# NEWEST row. A file rotated for age therefore has an mtime 30 days old, meaning
+# every row in it is at least 30 days old and deleting it destroys nothing inside
+# the promise. A file rotated for SIZE has mtime = now and can hold rows minutes
+# old — the floor protects exactly that file for its full 30 days, which is the case
+# the floor exists for. And because mtime is the last append, age-rotation only
+# fires after 30 days with no appends at all: it is idle collection, not retention
+# control — nothing should expect it to bound the archive's growth.
+ARCHIVE_MAX_AGE_SECONDS = 30 * 86400    # and once its mtime is this old
+ARCHIVE_MAX_GENERATIONS = 3             # rotated generations kept per stem, age floor permitting
+# A flush-side bound on the copy retry, not a storage bound: a digest delivered
+# with full_text=unavailable is owed only its archive copy, and the flush retries
+# it once per tick — at most this many times (8 ≈ 4 minutes at the 30 s tick).
+# Past the bound the flush delivers ONE final digest marked full_text=lost and
+# takes the rows: an unbounded retry is silent starvation — the peer never
+# receives another digest while its pending file grows on the failing disk.
+ARCHIVE_RETRY_MAX = 8
+
+
+def _metric(name: str, value: int = 1) -> None:
+    """Best-effort archive counter under the ``archive`` category.
+
+    ``hermes_mesh.common`` is only reachable when this module is imported as part of the
+    package; the coalesce unit tests also load it standalone by file path, where there is
+    no package context and no metrics sink — the counter is then simply dropped rather
+    than making a bookkeeping call able to break storage.
+    """
+    try:
+        from .common import record_metric
+    except Exception:
+        return
+    try:
+        record_metric("archive", name, value)
+    except Exception:
+        pass
+
 
 def _urgent(action: str, reply: str) -> bool:
     """An envelope that asks for something is never coalesced."""
@@ -106,6 +145,43 @@ class Coalescer:
         with open(path, "r", encoding="utf-8") as fh:
             return [line.strip() for line in fh if line.strip()]
 
+    def _mend_tail(self, path: str) -> None:
+        """Repair a crash-torn final line so the next append does not corrupt a row.
+
+        A crash mid-append leaves a final line without its newline, and concatenating the
+        next append onto it corrupts BOTH lines — pending() then skips them forever. But
+        truncation is only right for a genuinely torn write: a write can flush the whole row
+        and die before the newline, and that fragment is good mail. Parse the tail after the
+        last newline — if it is complete JSON keep it and just mend the line end; only an
+        unparseable fragment is truncated away. Best-effort: a fault here must never refuse
+        the append itself. Shared by the pending queue and the archive, which are both
+        append-only JSONL files with the same crash window.
+        """
+        try:
+            if os.path.getsize(path):
+                with open(path, "rb+") as fh:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        fh.seek(0)
+                        data = fh.read()
+                        cut = data.rfind(b"\n") + 1
+                        try:
+                            json.loads(data[cut:].decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            fh.truncate(cut)
+                            logger.warning(
+                                "[mesh] coalesce: dropped torn final line in %s", path
+                            )
+                        else:
+                            fh.seek(0, os.SEEK_END)
+                            fh.write(b"\n")
+                            logger.warning(
+                                "[mesh] coalesce: kept intact final row missing its newline in %s",
+                                path,
+                            )
+        except OSError:
+            pass
+
     def pending(self, peer: str) -> list[dict]:
         items: list[dict] = []
         for line in self._pending_lines(peer):
@@ -150,37 +226,9 @@ class Coalescer:
         item = dict(item)
         item.setdefault("received_at", time.time())
         path = self._path(peer)
-        # A crash mid-append leaves a final line without its newline, and concatenating the
-        # next append onto it corrupts BOTH lines — pending() then skips them forever. But
-        # truncation is only right for a genuinely torn write: a write can flush the whole row
-        # and die before the newline, and that fragment is good mail. Parse the tail after the
-        # last newline — if it is complete JSON keep it and just mend the line end; only an
-        # unparseable fragment is truncated away. Best-effort: a fault here must never refuse
-        # the append itself.
-        try:
-            if os.path.getsize(path):
-                with open(path, "rb+") as fh:
-                    fh.seek(-1, os.SEEK_END)
-                    if fh.read(1) != b"\n":
-                        fh.seek(0)
-                        data = fh.read()
-                        cut = data.rfind(b"\n") + 1
-                        try:
-                            json.loads(data[cut:].decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            fh.truncate(cut)
-                            logger.warning(
-                                "[mesh] coalesce: dropped torn final line in %s", path
-                            )
-                        else:
-                            fh.seek(0, os.SEEK_END)
-                            fh.write(b"\n")
-                            logger.warning(
-                                "[mesh] coalesce: kept intact final row missing its newline in %s",
-                                path,
-                            )
-        except OSError:
-            pass
+        # Mend a crash-torn final line first or this append concatenates onto the
+        # fragment and corrupts a good row.
+        self._mend_tail(path)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(item, ensure_ascii=False) + "\n")
         # The append already succeeded, so the recount is informational only: if it fails the
@@ -223,12 +271,37 @@ class Coalescer:
                 logger.warning("[mesh] coalesce: skipping peer %s during due() scan (%s)", peer, exc)
         return out
 
-    def build_digest(self, peer: str) -> tuple[Optional[str], list[dict]]:
-        """Return (body_text, items_taken). Items beyond max_items stay on disk."""
+    def build_digest(
+        self,
+        peer: str,
+        archived: bool = True,
+        limit: Optional[int] = None,
+        abandoned: bool = False,
+    ) -> tuple[Optional[str], list[dict]]:
+        """Return (body_text, items_taken). Items beyond the cap stay on disk.
+
+        ``archived`` is whether this batch's truncated rows were actually copied into
+        ``.delivered/`` — the flush archives BEFORE composing, so the marker each
+        truncated item carries can tell the truth: ``full_text=<path>`` only when a copy
+        exists, ``full_text=unavailable`` (and no path anywhere) when it does not. A
+        reader must never be handed a locator that does not resolve.
+
+        ``abandoned`` overrides ``archived`` and composes the loss notice instead:
+        ``full_text=lost`` — again no path — for a batch whose archive copy was
+        abandoned after ARCHIVE_RETRY_MAX failed retries. The three marker values
+        are a vocabulary, not a flag: ``<path>`` says a copy exists,
+        ``unavailable`` says none was written but a retry may yet land, ``lost``
+        says stop looking.
+
+        ``limit`` pins the digest to exactly the first ``limit`` rows — the slice a
+        degraded flush owes its abandonment notice for — instead of the first
+        ``max_items``.
+        """
         items = self.pending(peer)
         if not items:
             return None, []
-        taken = items[: self.max_items]
+        cap = self.max_items if limit is None else int(limit)
+        taken = items[:cap]
         held = len(items) - len(taken)
         hours = ""
         try:
@@ -245,38 +318,197 @@ class Coalescer:
             f"not asking for a reply. Read them; nothing here needs an answer.",
             "",
         ]
+        any_truncated = False
         for i, item in enumerate(taken, 1):
             body = str(item.get("body", ""))
             if len(body) > self.preview_chars:
+                any_truncated = True
+                marker = f"truncated=yes remaining_chars={len(body) - self.preview_chars}"
+                if abandoned:
+                    marker += " full_text=lost"
+                elif archived:
+                    marker += f" full_text={self._archive_path(peer)}"
+                else:
+                    marker += " full_text=unavailable"
                 body = body[: self.preview_chars].rstrip() + " […]"
+            else:
+                marker = "truncated=no"
             try:
                 when = time.strftime("%H:%M:%S", time.localtime(float(item.get("received_at", 0))))
             except (TypeError, ValueError, OverflowError, OSError):
                 when = "??:??:??"
-            lines.append(f"--- [{i}] {when}  id={item.get('id', '?')}  action={item.get('action', 'info')}")
+            lines.append(
+                f"--- [{i}] {when}  id={item.get('id', '?')}  "
+                f"action={item.get('action', 'info')}  {marker}"
+            )
             lines.append(body)
             lines.append("")
         if held:
             lines.append(f"({held} more held on disk — {self._path(peer)})")
-        # The delivered batch is archived by take(); this line must name THAT file, not the pending
-        # queue, or it points at a path the same flush is about to delete.
-        lines.append(
-            f"(full text of these {len(taken)} kept at {self._archive_path(peer)} until the next flush)"
-        )
+        # The footer names the archive only when this batch actually put truncated rows in
+        # it — never a locator that does not resolve, and never a promise of full text the
+        # archive does not hold (untruncated rows are not archived).
+        if any_truncated:
+            if abandoned:
+                lines.append(
+                    f"(full text of truncated items lost — the archive copy failed "
+                    f"{ARCHIVE_RETRY_MAX} retries and is abandoned; the pending rows "
+                    f"are taken with this digest. Stop looking.)"
+                )
+            elif archived:
+                lines.append(
+                    f"(full text of truncated items kept at {self._archive_path(peer)})"
+                )
+            else:
+                lines.append(
+                    "(full text of truncated items unavailable — the archive copy failed; "
+                    "the pending rows stay on disk for the retry that can archive them)"
+                )
         return "\n".join(lines), taken
+
+    def archive_batch(self, peer: str, limit: Optional[int] = None) -> str:
+        """Copy the rows the next digest will truncate into ``.delivered/<stem>.jsonl``.
+
+        A COPY, never a move — the pending rows stay put, so a failed write here loses
+        nothing and the flush can still deliver the digest with an honest
+        ``full_text=unavailable`` marker. Only bodies the digest cannot show
+        (``len(body) > preview_chars``) are copied, and only the first ``max_items``
+        rows — the set build_digest() will take — so the archive holds exactly what the
+        digest could not render. Rows are appended raw: a rotation renames whole files
+        and an append writes whole lines, so a JSONL row is never split.
+
+        ``limit`` pins the copy to exactly the first ``limit`` rows instead — the set
+        a digest already delivered and published a locator for. The retry must not
+        widen to the first ``max_items`` of a queue that may have grown since that
+        delivery: rows beyond the slice were never in a digest, and archiving them
+        early would attach full text to a locator no digest ever published. The cap
+        counts the same parsed-dict rows take() counts, through the same
+        ``_pending_lines`` walk and the same ``preview_chars`` filter.
+
+        The file is created only when there is something to put in it. Raises on write
+        failure; the caller degrades the digest, never refuses it. NOT idempotent:
+        a partial write leaves full lines plus a torn tail — ``_mend_tail()``
+        repairs the tear and the retry then appends the same rows again, which is
+        acceptable because the archive is append-only and dedupe is by id at read
+        time, never by count.
+        """
+        kept: list[str] = []
+        seen = 0
+        cap = self.max_items if limit is None else int(limit)
+        for line in self._pending_lines(peer):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if seen >= cap:
+                break
+            seen += 1
+            if len(str(row.get("body", ""))) > self.preview_chars:
+                kept.append(line)
+        archive = self._archive_path(peer)
+        if not kept:
+            return archive
+        self._rotate_archive(archive)
+        self._mend_tail(archive)
+        with open(archive, "a", encoding="utf-8") as fh:
+            for line in kept:
+                fh.write(line + "\n")
+            fh.flush()
+        return archive
+
+    def _rotate_archive(self, archive: str) -> None:
+        """Move a too-large or too-old live archive aside as a timestamped generation.
+
+        Rotation is a rename: the file moves whole, so a JSONL row is never split across
+        generations, and the next append re-creates the live archive fresh.
+        """
+        try:
+            st = os.stat(archive)
+        except OSError:
+            return
+        if st.st_size <= ARCHIVE_MAX_BYTES and (
+            time.time() - st.st_mtime <= ARCHIVE_MAX_AGE_SECONDS
+        ):
+            return
+        arch_dir = os.path.dirname(archive)
+        stem = os.path.basename(archive)[: -len(".jsonl")]
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime())
+        rotated = os.path.join(arch_dir, f"{stem}.{stamp}.jsonl")
+        n = 0
+        while os.path.exists(rotated):
+            n += 1
+            rotated = os.path.join(arch_dir, f"{stem}.{stamp}.{n}.jsonl")
+        os.rename(archive, rotated)
+        self._prune_generations(arch_dir, stem)
+
+    def _prune_generations(self, arch_dir: str, stem: str) -> None:
+        """Keep at most ARCHIVE_MAX_GENERATIONS rotated files per stem.
+
+        The 30-day floor is the durability promise and outranks the cap: a generation
+        younger than the floor is never deleted, so when every excess generation is still
+        young the cap is exceeded on purpose — recorded as ``archive/cap-exceeded`` —
+        rather than enforced into a loss.
+        """
+        prefix = f"{stem}."
+        try:
+            gens = [
+                name
+                for name in os.listdir(arch_dir)
+                if name.startswith(prefix)
+                and name.endswith(".jsonl")
+                and name != f"{stem}.jsonl"
+            ]
+        except OSError:
+            return
+        if len(gens) <= ARCHIVE_MAX_GENERATIONS:
+            return
+        try:
+            gens.sort(key=lambda n: os.path.getmtime(os.path.join(arch_dir, n)))
+        except OSError:
+            gens.sort()
+        now = time.time()
+        excess = len(gens) - ARCHIVE_MAX_GENERATIONS
+        # The floor is safe because the young-check precedes the unlink on EVERY
+        # iteration — not because the list is sorted. Any ordering can only
+        # under-prune. Hoisting this check out of the loop, or moving the unlink
+        # above it, removes the floor entirely regardless of sort order.
+        for name in gens:
+            if excess <= 0:
+                break
+            path = os.path.join(arch_dir, name)
+            try:
+                young = (now - os.path.getmtime(path)) < ARCHIVE_MAX_AGE_SECONDS
+            except OSError:
+                continue
+            if young:
+                _metric("cap-exceeded")
+                logger.warning(
+                    "[mesh] coalesce: %d rotated archives for %s over the cap of %d; "
+                    "the excess is inside the 30-day floor — keeping them anyway",
+                    len(gens), stem, ARCHIVE_MAX_GENERATIONS,
+                )
+                break
+            try:
+                os.unlink(path)
+            except OSError:
+                continue
+            _metric("pruned")
+            excess -= 1
 
     def take(self, peer: str, count: int) -> None:
         """Remove the first `count` items, rewriting what remains.
 
-        The delivered batch is written to the ``.delivered/`` archive first, so the path a
-        digest names still holds the full text after the digest has been enqueued. Without
-        this the footer pointed at a file the same call had just deleted.
+        The archive is not written here: ``archive_batch()`` copies the truncated rows
+        into ``.delivered/`` BEFORE the digest is composed, so the digest's marker can
+        report whether the copy exists. take() only deletes what the enqueue already
+        secured — still the last step of a flush, deleting nothing it did not deliver.
 
         The rewrite carries raw lines, not re-parsed rows: `count` indexes parsed items, and a
         line that does not parse is neither taken nor counted — it is written back verbatim so a
         corrupt row is not destroyed by an unrelated flush.
         """
-        taken: list[str] = []
         rest: list[str] = []
         seen = 0
         for line in self._pending_lines(peer):
@@ -292,17 +524,9 @@ class Coalescer:
                 rest.append(line)
                 continue
             if seen < count:
-                taken.append(line)
                 seen += 1
             else:
                 rest.append(line)
-        if taken:
-            archive = self._archive_path(peer)
-            tmp_a = archive + ".tmp"
-            with open(tmp_a, "w", encoding="utf-8") as fh:
-                for line in taken:
-                    fh.write(line + "\n")
-            os.replace(tmp_a, archive)
         if not rest:
             self.clear(peer)
             return

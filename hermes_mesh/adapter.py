@@ -43,7 +43,7 @@ except ImportError:
 from . import float as _float
 from . import outbox as _outbox
 from . import threads as _threads
-from .coalesce import Coalescer, _urgent
+from .coalesce import ARCHIVE_RETRY_MAX, Coalescer, _urgent
 from .identity import get_raw_agent_identity
 from .common import MESH_DSN_HEADER, MESH_DSN_VALUE
 from .session_relay import _dsn_enabled, _send_delivery_error, _validate_agent_name
@@ -305,6 +305,16 @@ class MeshAdapter(BasePlatformAdapter):
         )
         self._mesh_processor: Optional[asyncio.Task] = None
         self._coalesce_flusher: Optional[asyncio.Task] = None
+        # Peers whose digest was delivered while the archive copy failed: peer ->
+        # {"n": the rows that digest covered, "attempts": copy retries made}. The
+        # next flush for such a peer retries the COPY and the take, never the mail
+        # — a full disk must not burn a turn per peer per tick — up to
+        # ARCHIVE_RETRY_MAX times; past the bound it delivers ONE digest marked
+        # full_text=lost and takes the rows, because an unbounded retry is silent
+        # starvation: no digest ever again while the pending file grows on the
+        # failing disk. Deliberately in memory: a restart resets attempts,
+        # granting one fresh chance instead of leaving a peer permanently wedged.
+        self._archive_degraded: dict[str, dict] = {}
         # Set by disconnect() before anything is cancelled, cleared by connect(): no producer
         # may mint a digest while the adapter is closing (the urgent path outlives the flusher).
         self._closing: bool = False
@@ -421,6 +431,11 @@ class MeshAdapter(BasePlatformAdapter):
             for peer, taken in reversed(stranded):
                 try:
                     self._coalesce.restore(peer, taken)
+                    # Restoring PREPENDS rows, so "the first n pending rows were
+                    # already delivered" is no longer true — forget the degraded
+                    # marker or a later flush would take() restored rows without
+                    # ever delivering them.
+                    self._archive_degraded.pop(peer, None)
                     restored += 1
                 except OSError as exc:
                     logger.warning(
@@ -1084,6 +1099,9 @@ class MeshAdapter(BasePlatformAdapter):
         peer, taken = batch
         try:
             self._coalesce.restore(peer, taken)
+            # The put-back rows now lead the pending file: any "first n already
+            # delivered" marker would let a later flush take() them without a digest.
+            self._archive_degraded.pop(peer, None)
         except OSError as exc:
             logger.warning(
                 "[mesh] coalesce: could not restore stranded digest for %s (%s)",
@@ -1091,7 +1109,43 @@ class MeshAdapter(BasePlatformAdapter):
             )
 
     def _flush_coalesced(self, peer: str) -> None:
-        """Build one digest turn from a peer's pending items and enqueue it."""
+        """Build one digest turn from a peer's pending items and enqueue it.
+
+        Must stay SYNCHRONOUS. The archive append, rotation and prune form ONE
+        uninterrupted block against the event loop; that is what stops two
+        flushes for one peer from archiving the same rows with a rotation
+        between them. The whole flush — archive copy, digest build, event
+        compose, enqueue, take — is that same block, which is what prevents the
+        30s loop and the urgent path in _handle_mesh from interleaving a
+        pending-file append with an archive rotation or a take(). If this ever
+        becomes async, the lock must be per-peer and must wrap
+        append+rotate+prune together, never the append alone.
+        """
+        # Deliver once; retry the COPY, never the MAIL — and only up to
+        # ARCHIVE_RETRY_MAX times. A peer recorded below already sent its digest
+        # with full_text=unavailable: it owes the archive only the rows that
+        # digest covered. getattr like _closing below: probes may use a stub self.
+        degraded = getattr(self, "_archive_degraded", {}).get(peer)
+        abandoned = False
+        limit = None
+        if degraded is not None:
+            n = degraded["n"]
+            degraded["attempts"] += 1
+            if degraded["attempts"] <= ARCHIVE_RETRY_MAX:
+                try:
+                    self._coalesce.archive_batch(peer, limit=n)
+                except Exception:
+                    return                 # still broken: deliver NOTHING this tick
+                self._coalesce.take(peer, n)
+                del self._archive_degraded[peer]
+                return                     # the mail was delivered on the earlier tick
+            # The bound is spent. An UNBOUNDED retry is the silent loss this map
+            # exists to prevent — no digest ever again, while the pending file
+            # grows on the disk that is already failing. Abandon loudly instead:
+            # fall through to the normal compose/enqueue path for exactly the
+            # same rows, with the marker pinned to full_text=lost.
+            abandoned = True
+            limit = n
         if self._coalesce is None:
             return
         # One guard covers both producers — the 30s flush loop and the urgent path in
@@ -1100,8 +1154,35 @@ class MeshAdapter(BasePlatformAdapter):
         # getattr rather than self._closing: probes exercise this method on a stub self.
         if getattr(self, "_closing", False):
             return
-        body, taken = self._coalesce.build_digest(peer)
+        # Archive FIRST: copy the rows the digest will truncate, so the marker composed
+        # below can tell the truth about whether the full text is reachable. A copy
+        # deletes nothing, so the enqueue-before-delete invariant is untouched — the
+        # move is of the COPY earlier, not of the delete. An abandoned flush skips
+        # this entirely: the retry bound is spent, the copy is no longer owed.
+        archive_ok = True
+        if not abandoned:
+            try:
+                self._coalesce.archive_batch(peer)
+            except Exception as exc:
+                # Durability degradation must never become a delivery outage: the digest
+                # still goes out, its truncated items marked full_text=unavailable, and
+                # take() is skipped so the pending rows — the only complete copy left —
+                # stay on disk for the retry that can archive them.
+                archive_ok = False
+                record_metric("archive", "write-failed")
+                logger.warning(
+                    "[mesh] coalesce: archive copy for %s failed (%s); "
+                    "digest will mark truncated items full_text=unavailable",
+                    peer,
+                    exc,
+                )
+        body, taken = self._coalesce.build_digest(
+            peer, archived=archive_ok, limit=limit, abandoned=abandoned
+        )
         if not body or not taken:
+            if abandoned:
+                # The owed rows are already gone from disk; the debt is moot.
+                self._archive_degraded.pop(peer, None)
             return
         # The id carries the peer AND a nanosecond stamp: per-peer alone still collides when the same
         # peer is flushed twice inside one second (a 25-item cap plus two urgents), and anything
@@ -1127,7 +1208,25 @@ class MeshAdapter(BasePlatformAdapter):
         except asyncio.QueueFull:
             logger.warning("[mesh] coalesce: inbox full, digest for %s stays on disk", peer)
             return
-        self._coalesce.take(peer, len(taken))
+        # A failed archive copy leaves the pending rows on disk deliberately: the enqueued
+        # digest says the full text is unavailable, and the next flush retries the copy —
+        # taking now would delete the only complete copy behind a dead locator.
+        if abandoned:
+            # The loud loss notice is queued: take exactly the rows this digest
+            # covered, close the debt, and count the abandonment.
+            self._coalesce.take(peer, len(taken))
+            self._archive_degraded.pop(peer, None)
+            record_metric("archive", "abandoned")
+        elif archive_ok:
+            self._coalesce.take(peer, len(taken))
+        else:
+            # The mail is already on its way; the peer owes only the copy now.
+            # Remember how many rows that digest covered so the next flush retries
+            # archive_batch+take for exactly that slice instead of minting a second
+            # digest every tick — and so a full inbox above never marks undelivered
+            # rows as copy-only (this line is unreachable unless put_nowait succeeded).
+            # attempts counts the retries; ARCHIVE_RETRY_MAX bounds them.
+            self._archive_degraded[peer] = {"n": len(taken), "attempts": 0}
         record_metric("receive", "digest")
         logger.info("[mesh] digest from=%s items=%d -> one turn", peer, len(taken))
 
