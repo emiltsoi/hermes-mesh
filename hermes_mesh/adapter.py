@@ -8,7 +8,7 @@ every ordering question in this file. Teardown restores an undelivered batch by 
 task's own cancel count (`Task.cancelling`), which is a 3.11 API: on 3.10 the fallback reads 0, so an
 absorbed cancel leaves the already-taken digest UNRESTORED and, if the sentinel could not be queued,
 the loop blocks at get() forever. requires-python is therefore >=3.11 by correctness, not conservatism.
-    
+
 Runs an aiohttp HTTP server that receives one-way mesh pings from other
 Hermes fleet agents, validates Ed25519 signatures, parses the mesh
 metadata envelope, and routes the message into the configured platform

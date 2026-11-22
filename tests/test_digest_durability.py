@@ -19,7 +19,7 @@ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from hermes_mesh.coalesce import Coalescer
+from hermes_mesh.coalesce import Coalescer  # noqa: E402  (import must follow the sys.path insert)
 
 
 def _coalescer(tmp_path, **kw):
@@ -179,10 +179,10 @@ def test_t4_rotation_honours_its_bounds_and_never_splits_a_row(tmp_path, monkeyp
     os.utime(archive, (aged, aged))
     c.add("kore", {"id": "new1", "action": "info", "reply": "no", "body": "n" * 60})
     c.archive_batch("kore")
-    assert [json.loads(l)["id"] for l in _lines(archive)] == ["new1"]
+    assert [json.loads(ln)["id"] for ln in _lines(archive)] == ["new1"]
     gens = _generation_names(c, "kore")
     assert len(gens) == 1
-    gen_rows = [json.loads(l) for l in _lines(os.path.join(arch_dir, gens[0]))]
+    gen_rows = [json.loads(ln) for ln in _lines(os.path.join(arch_dir, gens[0]))]
     assert gen_rows == [{"id": "old1", "body": "o" * 60}]     # whole row, never split
 
     # — size bound: a live archive over the byte cap rotates the same way.
@@ -251,8 +251,8 @@ def test_t6_a_batch_with_exactly_one_item_over_700b_is_marked(tmp_path):
     c.add("kore", {"id": "small", "action": "info", "reply": "no", "body": "short"})
     c.archive_batch("kore")
     body, _ = c.build_digest("kore")
-    header1 = next(l for l in body.splitlines() if "id=only1" in l)
-    header2 = next(l for l in body.splitlines() if "id=small" in l)
+    header1 = next(ln for ln in body.splitlines() if "id=only1" in ln)
+    header2 = next(ln for ln in body.splitlines() if "id=small" in ln)
     assert "truncated=yes" in header1
     assert "remaining_chars=1" in header1                     # characters, not bytes
     assert "truncated=no" in header2
@@ -322,7 +322,7 @@ def test_t10_a_body_containing_a_literal_ellipsis_is_not_marked(tmp_path):
     c.archive_batch("kore")
     body, _ = c.build_digest("kore")
 
-    header = next(l for l in body.splitlines() if "id=lit1" in l)
+    header = next(ln for ln in body.splitlines() if "id=lit1" in ln)
     assert "truncated=no" in header
     assert "remaining_chars" not in header
     assert "full_text" not in header                          # no locator needed
@@ -358,7 +358,7 @@ def test_t12_archive_failure_degrades_the_marker_not_the_delivery(tmp_path, monk
 
     events = _drain_inbox(adapter)
     assert len(events) == 1                                   # (a) still delivered
-    header = next(l for l in events[0].text.splitlines() if "id=k1" in l)
+    header = next(ln for ln in events[0].text.splitlines() if "id=k1" in ln)
     assert "truncated=yes" in header                          # (b) truthful marker…
     assert "remaining_chars=40" in header
     assert "full_text=unavailable" in header
@@ -526,7 +526,7 @@ def test_t16_the_abandoned_digest_says_lost_and_the_rows_are_taken(tmp_path, mon
         adapter._flush_coalesced("kore")
     events = _drain_inbox(adapter)
     assert len(events) == 1                                   # exactly one lost digest
-    header = next(l for l in events[0].text.splitlines() if "id=k1" in l)
+    header = next(ln for ln in events[0].text.splitlines() if "id=k1" in ln)
     assert "full_text=lost" in header                         # stop looking…
     assert c._archive_path("kore") not in events[0].text      # …and no dead locator
     assert get_metrics()["archive"]["abandoned"] - before == 1
