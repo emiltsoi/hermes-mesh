@@ -435,7 +435,7 @@ Hermes agents are not the only mesh participants. The mesh envelope/signature fa
 | **DSH** | [dsh-fleet-mesh](https://github.com/emiltsoi/dsh-fleet-mesh) |
 | **Shared registry** | [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) |
 
-Hermes, OpenClaw, and diploid-agent use the same local vault (`mesh/agents/<name>/identity.yaml`), the same `[mesh][from:...][to:...]` envelope, the same Ed25519 wire signatures, and the same optional [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) server. A Hermes agent can `mesh_send(agent="diploid-0", message="...")` and the diploid agent receives the full envelope and can reply back the same way. `dsh-fleet-mesh` implements the same wire-envelope/signing family with its own deployment cache and registry client; verify exact cross-runtime interoperability before relying on it.
+Hermes, OpenClaw, and diploid-agent use the same local vault (`mesh/agents/<name>/identity.yaml`), the same `[mesh][from:...][to:...]` envelope, the same Ed25519 wire signatures, and the same optional [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) server. A Hermes agent can `mesh_send(agent="diploid-0", message="...")` and the diploid agent receives the full envelope and can reply back the same way. `dsh-fleet-mesh` implements the same wire-envelope/signing family with its own deployment cache and registry client, and is operational and tested.
 
 ### OpenClaw bridge
 
