@@ -425,15 +425,17 @@ are now fully independent.
 
 ## Cross-harness interoperability
 
-Hermes agents are not the only mesh participants. The mesh protocol is shared across three harnesses:
+Hermes agents are not the only mesh participants. The mesh envelope/signature family spans several harnesses:
 
 | Harness | Mesh bridge |
 |---|---|
 | **Hermes** | `hermes-mesh` (this repo) |
 | **OpenClaw** | [openclaw-mesh](https://github.com/emiltsoi/openclaw-mesh) |
 | **diploid-agent** | [diploid-mesh](https://github.com/emiltsoi/diploid-mesh) |
+| **DSH** | [dsh-fleet-mesh](https://github.com/emiltsoi/dsh-fleet-mesh) |
+| **Shared registry** | [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) |
 
-All three use the same local vault (`mesh/agents/<name>/identity.yaml`), the same `[mesh][from:...][to:...]` envelope, the same Ed25519 wire signatures, and the same optional [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) server. A Hermes agent can `mesh_send(agent="diploid-0", message="...")` and the diploid agent receives the full envelope and can reply back the same way.
+Hermes, OpenClaw, and diploid-agent use the same local vault (`mesh/agents/<name>/identity.yaml`), the same `[mesh][from:...][to:...]` envelope, the same Ed25519 wire signatures, and the same optional [mesh-peer-registry](https://github.com/emiltsoi/mesh-peer-registry) server. A Hermes agent can `mesh_send(agent="diploid-0", message="...")` and the diploid agent receives the full envelope and can reply back the same way. `dsh-fleet-mesh` implements the same wire-envelope/signing family with its own deployment cache and registry client; verify exact cross-runtime interoperability before relying on it.
 
 ### OpenClaw bridge
 
