@@ -4,6 +4,59 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-05
+
+Fifteen commits, ~2,200 lines — one feature and the review rounds that hardened it.
+
+### Added
+
+- **Inbound coalescing (`hermes_mesh/coalesce.py`, new module).** Every mesh message used to spawn
+  a turn whether or not the envelope asked for anything. One seat measured **167 inbound messages
+  in a day and 167 turns that were not work**, on a day the fleet was trying to do something else.
+  Non-urgent traffic from one peer now waits on disk and arrives as **one turn** carrying all of
+  it, flushed once the *oldest* pending item passes the window (checked every 30 s). The trigger is
+  the oldest item's age rather than a stretch of quiet, so a steadily-talking peer is still flushed
+  roughly every tick — the window bounds the wait, it does not require silence.
+  **Urgent is never delayed:** `action: do`, or any `reply:` other than `no`, flushes that peer's
+  digest first and then arrives immediately, so the digest is always older than the urgent message
+  that triggered it. Nothing is dropped — pending items live in a per-peer JSONL file under the
+  seat's mesh state dir and survive restart. Opt-in via
+  `platforms.mesh.extra.coalesce.enabled`.
+- **Digest durability.** A truncated digest now carries a marker with three truthful values:
+  `full_text=<path>` when the full text is on disk, `unavailable` when a retry may still land,
+  `lost` when it was abandoned. Rows over the preview limit are archived to `.delivered/` —
+  append-only, never the pending root, because a rotated file read as a queue would make the
+  archive itself a sender — rotated at 16 MB / 30 d across three generations, with the 30-day age
+  floor binding: the pruner refuses to delete a young generation under pressure and counts
+  `archive/cap-exceeded` instead.
+- Five new test modules — `test_coalesce.py`, `test_coalesce_huge_int.py`,
+  `test_coalesce_review_fixes.py`, `test_coalesce_round6_fixes.py`, `test_digest_durability.py` —
+  plus additions to `test_mesh.py`.
+
+### Changed
+
+- **Python >= 3.11 required** (was 3.10+). The 3.10 fallback was not a missing edge: teardown
+  reached the `None` sentinel normally, but the in-flight digest was **silently lost** and a hang
+  was possible, because `getattr(task, "cancelling", ...)()` returns 0 on 3.10 and the
+  restore-and-break never ran. A version that loses a digest is not a version that misses an edge.
+
+### Fixed
+
+- Coalescing loss paths closed across five review rounds: in-flight loss during shutdown, case
+  folding, good-mail truncation, ordering, a shared store, and the legacy-archive sweep (now
+  one-shot, marker-gated and fail-safe). **One of these commits closes a defect introduced by an
+  earlier fix in the same series** — recorded rather than quietly folded in.
+- `pending()` caught `JSONDecodeError` but not `ValueError`, so a malformed row could take the
+  reader down instead of being skipped.
+- The pruner's guard now tests its **writer**, not merely its exposure (T18a/T18b).
+
+### Docs
+
+- The at-least-once delivery contract is stated at the top of the adapter.
+- Nine ruff findings cleared; `main` CI green.
+
+## [0.1.28] - 2026-11-20
+
 ### Fixed
 - **Float transport silently dropped every message over Telegram's 4096-character cap.**
   `float.send()` posted the whole message in one `sendMessage`; above the cap Telegram answers
@@ -37,6 +90,13 @@ All notable changes to this project are documented here.
 - `tests/test_float_chunking.py` — boundary (4000/4001 escaped, raw≠escaped), entity integrity,
   escape-expansion ceiling with an exactly-computed marker, empty/whitespace, redaction on all
   three failure paths, wall-budget exhaustion, and log-content assertions.
+
+## [0.1.24 – 0.1.27] — not recorded
+
+Four releases shipped between `0.1.23` and `0.1.28` with no changelog entries. This is a gap in
+the record, not a gap in the code: the tags exist and the packages were published. It is listed
+here rather than backfilled from commit archaeology, because a release note reconstructed from
+memory of what a commit probably meant is worse than a stated absence.
 
 ## [0.1.23] - 2026-08-29
 

@@ -46,6 +46,9 @@ provide A2A support.
 
 ## Install
 
+Requires **Python 3.11 or newer**. On 3.10 the inbound digest is silently lost during shutdown
+and a hang is possible — a version that loses a message is not supported.
+
 ```bash
 pip install hermes-mesh
 ```
@@ -220,6 +223,46 @@ The `[mesh]` prefix is the canonical format. All mesh peers, including OpenClaw,
 - **Timestamp validation**: every inbound request must carry an `X-Mesh-Timestamp` header. The adapter rejects missing, non-numeric, or stale timestamps.
 - **Replay window**: a bounded TTL-based replay cache deduplicates message IDs and prevents replay attacks. Configured via `replay_window_size`, `replay_window_ttl`, `MESH_REPLAY_WINDOW_SIZE`, and `MESH_REPLAY_WINDOW_TTL`.
 - **Timestamp-included signing (DEFAULT ON)**: `X-Mesh-Timestamp` is included in the signed payload by default (the canonical JSON wire requires it — the replay-defense the contract demands). Set `MESH_SIGN_TIMESTAMP=0` to opt out (raw back-compat). Receivers accept both legacy body-only and timestamp-prefixed signatures for backward compatibility.
+
+## Inbound coalescing — the backpressure the transport never had
+
+Every mesh message spawns a turn, whether or not the envelope asks for anything. `action: info,
+reply: no` reads as "no cost" and it never was: **arrival is the cost.** One seat measured 167
+inbound messages in a day and 167 turns that were not work, on a day the fleet was trying to do
+something else — and the loop fed itself, because each long reply earned a long reply.
+
+Coalescing is applied **at the receiver**, because the receiver is the only party that can say what
+a turn is worth. Two rules:
+
+1. **Coalesce.** Non-urgent traffic from one peer waits on disk and arrives as **one turn** carrying
+   all of it, flushed once the *oldest* pending item is older than the window (checked every 30 s).
+   Ten informational messages cost one turn, not ten. Because the trigger is the oldest item's age
+   rather than a stretch of quiet, a steadily-talking peer is still flushed roughly every tick —
+   the window bounds the wait, it does not require silence, so nobody starves.
+2. **Never delay urgent.** An envelope that asks for action — `action: do`, or any `reply:` other
+   than `no` — flushes that peer's pending digest **first**, then arrives immediately. Order is
+   preserved: the digest is always older than the urgent message that triggered it.
+
+Nothing is dropped. Pending items live in a per-peer JSONL file under the seat's mesh state
+directory, so a restart loses nothing, and every digest carries the path to the full text so a
+truncated item can be read in full.
+
+```yaml
+platforms:
+  mesh:
+    extra:
+      coalesce:
+        enabled: true            # opt-in; default false
+        window_seconds: 600      # how long informational traffic waits for company
+        max_items: 25            # a digest never grows past this; the rest stays on disk
+        preview_chars: 700       # per item in the digest body
+```
+
+A truncated item is marked truthfully, three ways: `full_text=<path>` when the full text is on
+disk, `unavailable` when a retry may still land, `lost` when it was abandoned. Rows over the
+preview limit are archived append-only to `.delivered/`, rotated at 16 MB / 30 days across three
+generations, and the 30-day age floor is binding — the pruner refuses to delete a young generation
+under pressure rather than trade a message for space.
 
 ## Phase 5: mesh_core + diploid interop (0.1.23)
 
