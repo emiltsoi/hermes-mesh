@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Mapping
 from typing import Any, Iterable, Optional
 from urllib.parse import quote, unquote
 
@@ -83,6 +84,79 @@ def _urgent(action: str, reply: str) -> bool:
     if (reply or "").strip().lower() not in {"", "no"}:
         return True
     return (action or "").strip().lower() == "do"
+
+
+def resolve_archive_locator(locator: Mapping[str, object]) -> tuple[str, list[dict] | None]:
+    """Return (outcome, rows).
+
+    outcome in {"resolved", "expired", "unpinned", "broken"}.
+    rows is the parsed batch when outcome == "resolved", else None.
+
+    A pinned locator names a byte RANGE, not a file: ``path`` plus the
+    ``offset``/``length``/``sha`` of ``[offset, offset+length)`` in the live
+    archive. The file keeps growing and still rotates away; the range does not.
+    ``expired`` — the live file is absent, or the range no longer hashes — is
+    the ordinary aftermath of rotation, produced by the mechanism itself, so it
+    is never an alarm. ``broken`` — a malformed marker, or a store that cannot
+    be read — is a defect. ``unpinned`` is the third thing: a well-formed
+    pre-change marker carrying no range fields, which neither verifies like
+    ``resolved`` nor lies about its age like ``broken`` would.
+
+    It never raises for a bad locator: anything that cannot be read as one of
+    those four is ``broken``, not a traceback. And ``resolved`` returns the
+    complete batch or nothing — never a partial list.
+    """
+    if not isinstance(locator, Mapping):
+        return "broken", None
+    path = locator.get("path")
+    if not isinstance(path, str) or not path:
+        return "broken", None
+    pinned = [k for k in ("offset", "length", "sha") if k in locator]
+    if not pinned:
+        return "unpinned", None
+    if len(pinned) != 3:
+        return "broken", None          # a partial pin is malformed, not historical
+    try:
+        offset = int(locator["offset"])
+        length = int(locator["length"])
+    except (TypeError, ValueError):
+        return "broken", None
+    if offset < 0 or length < 0:
+        return "broken", None
+    for raw in (locator["offset"], locator["length"]):
+        # int() silently coerces bools and truncates floats — neither is a range.
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+            return "broken", None
+    sha = locator["sha"]
+    if not (
+        isinstance(sha, str)
+        and len(sha) == 64
+        and all(c in "0123456789abcdefABCDEF" for c in sha)
+    ):
+        return "broken", None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(length)
+    except FileNotFoundError:
+        return "expired", None         # the ordinary post-rotation state
+    except (OSError, ValueError, OverflowError):
+        return "broken", None          # unreadable store: permission, a directory
+    if len(data) != length or hashlib.sha256(data).hexdigest() != sha:
+        return "expired", None         # the range moved on — nothing to alarm on
+    try:
+        rows = []
+        for line in data.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("archived row is not an object")
+            rows.append(row)
+    except (UnicodeDecodeError, ValueError):
+        # The hash matched, so the corruption is inside the batch itself.
+        return "broken", None
+    return "resolved", rows
 
 
 class Coalescer:
@@ -277,6 +351,7 @@ class Coalescer:
         archived: bool = True,
         limit: Optional[int] = None,
         abandoned: bool = False,
+        locator: Optional[Mapping[str, object]] = None,
     ) -> tuple[Optional[str], list[dict]]:
         """Return (body_text, items_taken). Items beyond the cap stay on disk.
 
@@ -292,6 +367,14 @@ class Coalescer:
         are a vocabulary, not a flag: ``<path>`` says a copy exists,
         ``unavailable`` says none was written but a retry may yet land, ``lost``
         says stop looking.
+
+        ``locator`` is archive_batch()'s record for this batch's copy: when it
+        carries ``path``/``offset``/``length``/``sha`` the marker pins the byte
+        range it refers to — ``full_text=<path> offset=<n> length=<n> sha=<hex>``
+        — so a reader can tell "your rows are here" from "this file still
+        exists". Without it the marker keeps the old path-only shape, which
+        resolve_archive_locator reports as ``unpinned``: a copy exists, but it
+        cannot be verified to belong to this batch.
 
         ``limit`` pins the digest to exactly the first ``limit`` rows — the slice a
         degraded flush owes its abandonment notice for — instead of the first
@@ -327,7 +410,15 @@ class Coalescer:
                 if abandoned:
                     marker += " full_text=lost"
                 elif archived:
-                    marker += f" full_text={self._archive_path(peer)}"
+                    if locator is not None and all(
+                        k in locator for k in ("path", "offset", "length", "sha")
+                    ):
+                        marker += (
+                            f" full_text={locator['path']} offset={locator['offset']}"
+                            f" length={locator['length']} sha={locator['sha']}"
+                        )
+                    else:
+                        marker += f" full_text={self._archive_path(peer)}"
                 else:
                     marker += " full_text=unavailable"
                 body = body[: self.preview_chars].rstrip() + " […]"
@@ -366,7 +457,7 @@ class Coalescer:
                 )
         return "\n".join(lines), taken
 
-    def archive_batch(self, peer: str, limit: Optional[int] = None) -> str:
+    def archive_batch(self, peer: str, limit: Optional[int] = None) -> Optional[dict]:
         """Copy the rows the next digest will truncate into ``.delivered/<stem>.jsonl``.
 
         A COPY, never a move — the pending rows stay put, so a failed write here loses
@@ -385,6 +476,13 @@ class Coalescer:
         counts the same parsed-dict rows take() counts, through the same
         ``_pending_lines`` walk and the same ``preview_chars`` filter.
 
+        Returns a locator record — ``{path, offset, length, sha, rows}`` pinning the
+        byte range this copy occupies — or ``None`` when nothing was copied. The
+        offset is read from the file handle AFTER rotation and tail-mend (both move
+        the file; a rename taken after the offset is issued shifts every locator
+        already published), and ``length`` is ``fh.tell() - start``: bytes, measured —
+        never a character count over str, which is wrong for every non-ASCII row.
+
         The file is created only when there is something to put in it. Raises on write
         failure; the caller degrades the digest, never refuses it. NOT idempotent:
         a partial write leaves full lines plus a torn tail — ``_mend_tail()``
@@ -393,6 +491,7 @@ class Coalescer:
         time, never by count.
         """
         kept: list[str] = []
+        kept_rows: list[dict] = []
         seen = 0
         cap = self.max_items if limit is None else int(limit)
         for line in self._pending_lines(peer):
@@ -407,16 +506,28 @@ class Coalescer:
             seen += 1
             if len(str(row.get("body", ""))) > self.preview_chars:
                 kept.append(line)
+                kept_rows.append(row)
         archive = self._archive_path(peer)
         if not kept:
-            return archive
+            return None
         self._rotate_archive(archive)
         self._mend_tail(archive)
         with open(archive, "a", encoding="utf-8") as fh:
+            start = fh.tell()                 # post-rotation, post-mend byte offset
+            h = hashlib.sha256()
             for line in kept:
+                chunk = (line + "\n").encode("utf-8")
+                h.update(chunk)
                 fh.write(line + "\n")
             fh.flush()
-        return archive
+            length = fh.tell() - start        # bytes, measured — never len() over str
+        return {
+            "path": archive,
+            "offset": start,
+            "length": length,
+            "sha": h.hexdigest(),
+            "rows": kept_rows,
+        }
 
     def _rotate_archive(self, archive: str) -> None:
         """Move a too-large or too-old live archive aside as a timestamped generation.

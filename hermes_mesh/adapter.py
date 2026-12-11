@@ -1165,9 +1165,10 @@ class MeshAdapter(BasePlatformAdapter):
         # move is of the COPY earlier, not of the delete. An abandoned flush skips
         # this entirely: the retry bound is spent, the copy is no longer owed.
         archive_ok = True
+        locator = None
         if not abandoned:
             try:
-                self._coalesce.archive_batch(peer)
+                locator = self._coalesce.archive_batch(peer)
             except Exception as exc:
                 # Durability degradation must never become a delivery outage: the digest
                 # still goes out, its truncated items marked full_text=unavailable, and
@@ -1182,7 +1183,7 @@ class MeshAdapter(BasePlatformAdapter):
                     exc,
                 )
         body, taken = self._coalesce.build_digest(
-            peer, archived=archive_ok, limit=limit, abandoned=abandoned
+            peer, archived=archive_ok, limit=limit, abandoned=abandoned, locator=locator
         )
         if not body or not taken:
             if abandoned:
