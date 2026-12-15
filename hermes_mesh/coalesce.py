@@ -79,6 +79,28 @@ def _metric(name: str, value: int = 1) -> None:
         pass
 
 
+def peer_stem(peer: str) -> str:
+    """Filesystem-safe, collision-free stem for a peer name.
+
+    Sanitizing alone maps ``a b`` and ``a_b`` to the same file, merging two peers' mail under
+    one attribution, and hashing only the names it mangled still lets a legal name land on a
+    mangled one (``a b`` and ``a_b.<that-hash>`` shared a queue). Percent-encoding the RAW
+    name is injective instead: every name maps to exactly one stem and unquote() recovers it,
+    so no two senders can ever share a pending file.
+
+    Injective per BYTE, that is — filesystems fold case, and on a case-insensitive host
+    ``kore`` and ``Kore`` quote differently yet still land on one file. A short sha1 of the
+    RAW name is appended unconditionally, so stems that fold together still differ in their
+    suffix. Unreserved characters stay readable — ``kore`` stays ``kore.<hash>.jsonl`` — and
+    ``peers()`` strips the suffix and unquotes back to the true name.
+
+    Shared with the receipt store (receipts.py), which names its per-agent files
+    with the identical encoding.
+    """
+    digest = hashlib.sha1(peer.encode("utf-8")).hexdigest()[:8]
+    return f"{quote(peer, safe='')}.{digest}"
+
+
 def _urgent(action: str, reply: str) -> bool:
     """An envelope that asks for something is never coalesced."""
     if (reply or "").strip().lower() not in {"", "no"}:
@@ -177,22 +199,8 @@ class Coalescer:
 
     # -- storage ---------------------------------------------------------
     def _stem(self, peer: str) -> str:
-        """Filesystem-safe, collision-free stem for a peer name.
-
-        Sanitizing alone maps ``a b`` and ``a_b`` to the same file, merging two peers' mail under
-        one attribution, and hashing only the names it mangled still lets a legal name land on a
-        mangled one (``a b`` and ``a_b.<that-hash>`` shared a queue). Percent-encoding the RAW
-        name is injective instead: every name maps to exactly one stem and unquote() recovers it,
-        so no two senders can ever share a pending file.
-
-        Injective per BYTE, that is — filesystems fold case, and on a case-insensitive host
-        ``kore`` and ``Kore`` quote differently yet still land on one file. A short sha1 of the
-        RAW name is appended unconditionally, so stems that fold together still differ in their
-        suffix. Unreserved characters stay readable — ``kore`` stays ``kore.<hash>.jsonl`` — and
-        ``peers()`` strips the suffix and unquotes back to the true name.
-        """
-        digest = hashlib.sha1(peer.encode("utf-8")).hexdigest()[:8]
-        return f"{quote(peer, safe='')}.{digest}"
+        """Filesystem-safe stem for a peer name — delegates to ``peer_stem``."""
+        return peer_stem(peer)
 
     def _path(self, peer: str) -> str:
         return os.path.join(self.root, f"{self._stem(peer)}.jsonl")
