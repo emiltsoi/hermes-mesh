@@ -42,6 +42,7 @@ except ImportError:
 
 from . import float as _float
 from . import outbox as _outbox
+from . import receipts as _receipts
 from . import threads as _threads
 from .coalesce import ARCHIVE_RETRY_MAX, Coalescer, _urgent
 from .identity import get_raw_agent_identity
@@ -318,6 +319,17 @@ class MeshAdapter(BasePlatformAdapter):
         # Set by disconnect() before anything is cancelled, cleared by connect(): no producer
         # may mint a digest while the adapter is closing (the urgent path outlives the flusher).
         self._closing: bool = False
+        # receipt/1: the delivery-receipt store + its own per-asker limiter. The
+        # store is registered module-wide so mesh_health reads the SAME seat's
+        # counters (in-memory floor + durable marker), not a fresh view of disk.
+        self._receipt_store = _receipts.ReceiptStore()
+        _receipts.register_store(self._receipt_store)
+        _rrl = config.extra.get(
+            "receipt_rate_limit_per_minute",
+            os.getenv("MESH_RECEIPT_RATE_LIMIT") or _receipts.RATE_LIMIT_PER_MINUTE,
+        )
+        self._receipt_rate_limit = int(_rrl)
+        self._receipt_rate_buckets: Dict[str, tuple[int, float]] = {}
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # A reconnect reopens the flush path that disconnect() closed.
@@ -341,6 +353,10 @@ class MeshAdapter(BasePlatformAdapter):
 
         app = web.Application(client_max_size=1024 * 1024)
         app.router.add_post(f"/mesh/{self._route}", self._handle_mesh)
+        # receipt/1: the signed query endpoint lives at the LITERAL canonical
+        # path — senders derive it by replacing the webhook's last segment
+        # with `receipt`, and the signature's path line is this same string.
+        app.router.add_post(_receipts.ENDPOINT_PATH, self._handle_receipt_query)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -367,6 +383,11 @@ class MeshAdapter(BasePlatformAdapter):
             )
             return False
 
+        # receipt/1 reconciliation, synchronously on the bind's success and
+        # before any further await (architect ruling): a duplicate gateway that
+        # loses EADDRINUSE must never mark the LIVE gateway's open rows aborted,
+        # and the check must not interleave with the processor's first event.
+        self._reconcile_receipts()
         self._mark_connected()
         self._mesh_processor = asyncio.create_task(self._mesh_processor_loop())
         self._outbox_reaper = asyncio.create_task(self._outbox_reaper_loop())
@@ -414,17 +435,29 @@ class MeshAdapter(BasePlatformAdapter):
         # never have: take() already deleted its pending rows, so its batch goes back on disk
         # where the next boot's flush finds it. Ordinary queued events are in-memory mail the
         # sender retries after a 503 — a discarded digest has no retry path at all.
+        #
+        # receipt/1: every NON-digest event stranded in the queue was accepted
+        # (202) but never turned. Its only row says `delivered`, and a crash
+        # must not leave a delivered row that blocks its sender for T — so each
+        # gets `turn_aborted` unconditionally, session=null (no session ever
+        # existed for it).
+        stranded = []
+        while True:
+            try:
+                queued = self._mesh_inbox.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._mesh_inbox.task_done()
+            if queued is None:
+                continue            # the shutdown sentinel carries no receipt
+            batch = getattr(queued, "_coalesced_batch", None)
+            if batch is not None and self._coalesce is not None:
+                stranded.append(batch)
+            else:
+                self._write_receipt_rows(
+                    self._receipt_contexts(queued), "turn_aborted", session=None
+                )
         if self._coalesce is not None:
-            stranded = []
-            while True:
-                try:
-                    queued = self._mesh_inbox.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                self._mesh_inbox.task_done()
-                batch = getattr(queued, "_coalesced_batch", None)
-                if batch is not None:
-                    stranded.append(batch)
             # restore() PREPENDS each batch, so the drained order must be replayed backwards
             # or a peer's stranded digests come back newest-first.
             restored = 0
@@ -598,6 +631,17 @@ class MeshAdapter(BasePlatformAdapter):
             self._send_receive_dsn(request, text, sender, msg_id, "internal-error")
             return err
 
+        # receipt/1: the receipt context rides on the event so _process_mesh_event
+        # can write turn_started/aborted/completed against the SAME id, sender,
+        # and reply intent that the delivered row below records.
+        event._mesh_receipt = {
+            "message_id": msg_id,
+            "sender": sender,
+            "ref": ref,
+            "reply": reply,
+            "kind": "dsn" if is_dsn else "message",
+        }
+
         logger.info(
             "[mesh] received from=%s to=%s action=%s reply=%s id=%s",
             sender,
@@ -633,11 +677,20 @@ class MeshAdapter(BasePlatformAdapter):
                         "session": parsed.get("session"),
                         "from_session": parsed.get("from_session"),
                         "received_at": time.time(),
+                        # receipt/1: ref and reply intent must persist in the
+                        # pending row — the digest's turn rows need them, and a
+                        # delivered-but-pending item is what connect()
+                        # reconciliation tests `latest` against.
+                        "ref": ref,
+                        "kind": "dsn" if is_dsn else "message",
                     },
                 )
                 self._seen_message_ids[msg_id] = time.time()
                 self._expire_seen_messages()
                 record_metric("receive", "coalesced")
+                self._write_receipt_rows(
+                    [event._mesh_receipt], "delivered", session=None
+                )
                 logger.info(
                     "[mesh] coalesced from=%s id=%s pending=%d (one turn once the oldest item is %.0fs old — the window bounds the wait, which is what prevents starvation)",
                     sender, msg_id, held, self._coalesce.window_seconds,
@@ -679,10 +732,245 @@ class MeshAdapter(BasePlatformAdapter):
         self._seen_message_ids[msg_id] = time.time()
         self._expire_seen_messages()
         record_metric("receive", "total")
+        # receipt/1: `delivered` is written only after the enqueue succeeded —
+        # a QueueFull refusal above must not mint a row that says we hold mail
+        # we are about to tell the sender we dropped.
+        self._write_receipt_rows([event._mesh_receipt], "delivered", session=None)
         return web.json_response(
             {"status": "accepted", "delivery_id": msg_id},
             status=202,
         )
+
+    async def _handle_receipt_query(self, request: "web.Request") -> "web.Response":
+        """The receipt/1 query endpoint (SPEC §A6): POST /mesh/receipt.
+
+        Ed25519 auth FIRST — a query that cannot authenticate is a 401 before
+        it can cost anything. The per-asker rate limit is charged AFTER auth so
+        forged traffic cannot burn a real asker's budget. The signing input is
+        ``{ts}\\nPOST\\n/mesh/receipt\\n{asker}\\n<body>`` — the path line is
+        this literal canonical string regardless of the adapter's mount route.
+        """
+        def _unauthorized() -> "web.Response":
+            return web.json_response({"error": "unauthorized"}, status=401)
+
+        if self._auth_sentinel == "INSECURE_NO_AUTH":
+            return _unauthorized()
+        asker_raw = request.headers.get("X-Mesh-From", "")
+        signature = request.headers.get("X-Mesh-Signature", "")
+        timestamp = request.headers.get("X-Mesh-Timestamp", "")
+        if not asker_raw or not signature or not timestamp:
+            return _unauthorized()
+        try:
+            asker = _validate_agent_name(asker_raw)
+        except ValueError:
+            return _unauthorized()
+        try:
+            ts = float(timestamp)
+        except (TypeError, ValueError):
+            return _unauthorized()
+        if not math.isfinite(ts) or abs(time.time() - ts) > _receipts.TIMESTAMP_WINDOW_S:
+            return _unauthorized()
+
+        body = await request.read()
+        from . import auth
+
+        sender_info = get_raw_agent_identity(asker)
+        public_key = (
+            _transport_auth_value(_transport(sender_info, "hermes_webhook"), "public_key")
+            if sender_info
+            else None
+        )
+        if not public_key:
+            return _unauthorized()
+        # The signature covers the header bytes verbatim — the raw X-Mesh-From,
+        # not the validated-lowercased form the entitlement check below uses.
+        signed = _receipts.sign_input(timestamp, asker_raw, body)
+        try:
+            ok = await asyncio.to_thread(
+                auth.verify_ed25519, public_key, signed, signature
+            )
+        except Exception as exc:
+            logger.warning("[mesh] receipt query verification error: %s", exc)
+            return _unauthorized()
+        if not ok:
+            return _unauthorized()
+
+        rate_err = self._check_receipt_rate_limit(asker)
+        if rate_err:
+            return rate_err
+
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return web.json_response({"error": "bad_request"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "bad_request"}, status=400)
+
+        try:
+            target_agent = _validate_agent_name(str(payload.get("target_agent") or ""))
+        except ValueError:
+            return web.json_response(
+                {"error": "bad_request", "detail": "target_agent missing or invalid"},
+                status=400,
+            )
+        if target_agent != self._agent_name:
+            return web.json_response(
+                {"error": "bad_request", "detail": "target_agent is not this agent"},
+                status=400,
+            )
+
+        has_mid = "message_id" in payload
+        has_latest = "latest" in payload
+        if has_mid == has_latest:
+            # both present, or neither — exactly one query shape is allowed
+            return web.json_response(
+                {"error": "bad_request", "detail": "exactly one of message_id/latest"},
+                status=400,
+            )
+        if has_latest:
+            if payload["latest"] is not True:
+                return web.json_response(
+                    {"error": "bad_request", "detail": "latest must be true"},
+                    status=400,
+                )
+            status, answer = _receipts.receipt_answer(
+                self._receipt_store, target_agent, asker, latest=True
+            )
+            return web.json_response(answer, status=status)
+        message_id = payload["message_id"]
+        if not isinstance(message_id, str) or not message_id:
+            return web.json_response(
+                {"error": "bad_request", "detail": "message_id must be a non-empty string"},
+                status=400,
+            )
+        status, answer = _receipts.receipt_answer(
+            self._receipt_store, target_agent, asker, message_id=message_id
+        )
+        return web.json_response(answer, status=status)
+
+    def _check_receipt_rate_limit(self, asker: str) -> Optional["web.Response"]:
+        """60/min per authenticated asker, on by default, separate bucket map
+        from the send-path limiter (a receipt query must not cost send budget)."""
+        if self._receipt_rate_limit <= 0 or not asker:
+            return None
+        now = time.time()
+        bucket = self._receipt_rate_buckets.get(asker)
+        if bucket is None or now - bucket[1] > 60:
+            self._receipt_rate_buckets[asker] = (1, now)
+            return None
+        count, window_start = bucket
+        count += 1
+        self._receipt_rate_buckets[asker] = (count, window_start)
+        if count > self._receipt_rate_limit:
+            return web.json_response({"error": "rate_limited"}, status=429)
+        return None
+
+    # -- receipt/1 write sites --------------------------------------------
+    def _receipt_contexts(self, event) -> list:
+        """The [{message_id, sender, ref, reply, kind}] this event covers —
+        every item in a digest's taken batch, or the one intake ctx a direct
+        delivery carries. Computed once per event; a digest restored to disk
+        after cancel keeps its captured list."""
+        batch = getattr(event, "_coalesced_batch", None)
+        if batch is not None:
+            peer, items = batch
+            return [
+                {
+                    "message_id": item.get("id"),
+                    "sender": peer,
+                    "ref": item.get("ref"),
+                    "reply": item.get("reply") or "no",
+                    "kind": item.get("kind") or "message",
+                }
+                for item in items
+                if isinstance(item, dict) and item.get("id")
+            ]
+        ctx = getattr(event, "_mesh_receipt", None)
+        return [ctx] if ctx else []
+
+    def _write_receipt_rows(self, contexts: list, state: str, session) -> None:
+        """Append one row per ctx. A failed append only grows the failure
+        counter — a receipt write must never kill the turn it describes."""
+        for ctx in contexts:
+            try:
+                self._receipt_store.append(
+                    self._agent_name,
+                    message_id=ctx["message_id"],
+                    sender=ctx["sender"],
+                    state=state,
+                    session=session,
+                    ref=ctx.get("ref"),
+                    reply=ctx.get("reply") or "no",
+                    kind=ctx.get("kind") or "message",
+                )
+            except Exception as exc:  # noqa: BLE001 — never break delivery
+                logger.warning(
+                    "[mesh] receipt %s write failed for %s: %s",
+                    state, ctx.get("message_id"), exc,
+                )
+
+    def _reconcile_receipts(self) -> None:
+        """Close receipt rows a crash left open (SPEC §B4/B5).
+
+        Runs once, synchronously, the moment connect() owns the bind — before
+        the processor task exists. `turn_started` with no live task, and
+        `delivered` whose message is NOT sitting in the coalescer's pending
+        queues, both mean the process died between writes; each folds to
+        `turn_aborted` — an open row must not block its sender for T after the
+        crash that was supposed to end it.
+        """
+        store = self._receipt_store
+        try:
+            store.sync(self._agent_name)
+            if store.corrupt:
+                logger.warning(
+                    "[mesh] receipt store is corrupt — skipping connect() reconciliation"
+                )
+                return
+            pending_ids = set()
+            if self._coalesce is not None:
+                for peer in self._coalesce.peers():
+                    for item in self._coalesce.pending(peer):
+                        mid = item.get("id") if isinstance(item, dict) else None
+                        if mid:
+                            pending_ids.add(mid)
+            for mid, rows in store.latest_rows_by_message(self._agent_name).items():
+                last = rows[-1]
+                state = last.get("state")
+                if state == "turn_started" or (
+                    state == "delivered" and mid not in pending_ids
+                ):
+                    self._write_receipt_rows(
+                        [
+                            {
+                                "message_id": mid,
+                                "sender": last.get("sender"),
+                                "ref": last.get("ref"),
+                                "reply": last.get("reply"),
+                                "kind": last.get("kind"),
+                            }
+                        ],
+                        "turn_aborted",
+                        session=last.get("session"),
+                    )
+        except Exception as exc:
+            logger.warning("[mesh] receipt reconciliation failed: %s", exc)
+
+    def _finish_receipt_turn(self, event, session_key, contexts, task_failed: bool) -> None:
+        """The terminal receipt row for a consumed event.
+
+        The outcome the core fires on_processing_complete with is the truth —
+        an in-turn exception never propagates through `await task` (the host's
+        _process_message_background swallows it after recording FAILURE), so
+        only the recorded outcome distinguishes completed from aborted. The
+        await-based fallback stands for cores that never fire the hook.
+        """
+        if not contexts:
+            return
+        outcome = getattr(event, "_receipt_outcome", None)
+        if outcome not in ("turn_completed", "turn_aborted"):
+            outcome = "turn_aborted" if task_failed else "turn_completed"
+        self._write_receipt_rows(contexts, outcome, session_key)
 
     def _validate_timestamp(
         self, request: "web.Request"
@@ -1272,8 +1560,17 @@ class MeshAdapter(BasePlatformAdapter):
 
     async def _process_mesh_event(self, event: MessageEvent) -> None:
         """Dispatch one mesh message as a fresh gateway turn."""
-        coerce_plaintext_gateway_command(event)
-        await asyncio.to_thread(self._apply_topic_recovery, event)
+        # receipt/1: the contexts this event covers are captured FIRST — a digest
+        # restored to disk by the loop's cancel path nils its batch tag, and the
+        # abort row below must still name every message the turn took.
+        receipt_ctxs = self._receipt_contexts(event)
+        try:
+            coerce_plaintext_gateway_command(event)
+            await asyncio.to_thread(self._apply_topic_recovery, event)
+        except Exception:
+            # The turn never started and no session was ever resolved for it.
+            self._write_receipt_rows(receipt_ctxs, "turn_aborted", session=None)
+            raise
 
         session_key = build_session_key(
             event.source,
@@ -1287,17 +1584,27 @@ class MeshAdapter(BasePlatformAdapter):
         # task (not the mesh processor loop) and cleans the guard.
         if not self._start_session_processing(event, session_key):
             logger.warning("[mesh] Failed to start session processing for %s", session_key)
+            # Consumed but never turned — the delivered row must not stand.
+            self._write_receipt_rows(receipt_ctxs, "turn_aborted", session=session_key)
             return
 
         task = self._session_tasks.get(session_key)
         if task is None:
+            self._write_receipt_rows(receipt_ctxs, "turn_aborted", session=session_key)
             return
+        # The turn exists now — turn_started lands before its terminal row can.
+        self._write_receipt_rows(receipt_ctxs, "turn_started", session=session_key)
+        task_failed = False
         try:
             await task
         except asyncio.CancelledError:
             # Expected when a session command or ``busy_input_mode=interrupt``
             # cancels the in-flight turn.
-            pass
+            task_failed = True
+        except Exception:
+            self._finish_receipt_turn(event, session_key, receipt_ctxs, task_failed=True)
+            raise
+        self._finish_receipt_turn(event, session_key, receipt_ctxs, task_failed=task_failed)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         """Return minimal chat info for mesh sessions."""
@@ -1326,6 +1633,18 @@ class MeshAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
         """Close isolated mesh sessions; leave real platform sessions open."""
+        # receipt/1: this hook is the ONLY place the turn's outcome is
+        # observable on the current host — _process_message_background swallows
+        # an in-turn exception after firing this hook with FAILURE, so
+        # `await task` returning cannot distinguish completed from aborted.
+        # SUCCESS -> turn_completed; FAILURE/CANCELLED/anything else -> aborted.
+        try:
+            token = getattr(outcome, "value", outcome)
+            event._receipt_outcome = (
+                "turn_completed" if token == "success" else "turn_aborted"
+            )
+        except Exception:
+            pass
         source_chat_type = getattr(event.source, "chat_type", None)
         if source_chat_type == "dm":
             logger.debug("[mesh] Skipping session close for guest delivery")
