@@ -1328,7 +1328,11 @@ class TestRegistrySend:
 
         assert result.get("status") == "delivered"
         assert result.get("message_id") == "d1"
-        assert mock_pinned.call_count == 1
+        assert mock_pinned.call_count == 2
+
+        # receipt/1: the first pinned call is the pre-send predecessor query —
+        # §A6.2 swaps the webhook's last path segment for `receipt`.
+        assert mock_pinned.call_args_list[0][0][0] == "http://127.0.0.1:8646/receipt"
 
         url, body, headers, *_ = mock_pinned.call_args[0]
         assert url == "http://127.0.0.1:8646/mock-receive"
