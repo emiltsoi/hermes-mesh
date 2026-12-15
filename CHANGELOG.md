@@ -4,6 +4,42 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-16
+
+**Mesh delivery receipt (WO-20261209-3).** A send used to report `delivered` and stop there — the
+sender could not tell "queued" from "she is working on it" from "she is done", and the retry loop
+started there.
+
+### Added
+
+- **`POST /mesh/receipt`** — the receiver answers about its own state: `delivered` /
+  `turn_started` / `turn_completed` / `turn_aborted`, keyed on the message id, target agent and the
+  session that took the turn (`sessions[]` + `ambiguous` when two sessions touched one message).
+  Three-valued answers: `state` / `absent` / `unknown` — `unknown` never renders as `absent`.
+  Signed with the receive path's own Ed25519 model over
+  `{timestamp}\nPOST\n/mesh/receipt\n{asker}\n` + body.
+- **The block** — a `mesh_send` is refused (`error: predecessor_unprocessed`, `nothing_sent: true`)
+  while a `reply=yes` predecessor is unprocessed and recent. No bypass parameter; `unknown` always
+  passes; it decays after `predecessor_block_max_age_s` (default 900). `reply=no`, `reply=end`
+  (genuine terminators only, either direction) and DSNs never block.
+- **`mesh_receipt` tool** and `mesh_health` fields (`receipt_protocol`, `receipt_endpoint`,
+  `receipt_write_failures`, `clear-receipt-failures`).
+- Receipt rows written at `delivered` (normal and coalesced), `turn_started` (after the turn
+  actually starts), `turn_completed` (via `on_processing_complete`) and `turn_aborted`.
+
+### Fixed
+
+- `/mesh/receipt` is POST-only and rate-limited after authentication; a body-only signature is
+  refused; a bad `target_agent` is 400 not 404.
+- Test hermeticity: the 404 path no longer DSNs a live seat.
+
+## [0.1.30] - 2026-12-12
+
+**Archive locator expiry (WO-20261210-2).** The coalescing digest marker published
+`full_text=<path>` — a path is not a record: it cannot tell "your rows are here" from "this file
+still exists". The marker now pins the byte range: `full_text=<path> offset=<n> length=<n>
+sha=<sha256>`, resolved to `resolved` / `expired` / `unpinned` / `broken`.
+
 ## [0.1.29] - 2026-12-05
 
 Fifteen commits, ~2,200 lines — one feature and the review rounds that hardened it.
