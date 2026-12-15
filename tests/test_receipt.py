@@ -738,8 +738,13 @@ class TestWriteSites:
         req = _mesh_request(
             {"from": "ada", "text": _envelope(msg_id="m-x", recipient="britney")}
         )
-        resp = asyncio.run(adapter._handle_mesh(req))
+        # The 404 branch calls _send_receive_dsn -> auth.resolve_target("ada") ->
+        # the REAL webhook of a live seat. Without this stub the suite leaks
+        # DSN traffic onto a production inbox (ada measured 13). Stay hermetic.
+        with patch.object(type(adapter), "_send_receive_dsn") as dsn:
+            resp = asyncio.run(adapter._handle_mesh(req))
         assert resp.status == 404
+        assert dsn.call_count == 1 and dsn.call_args[0][4] == "not-found"
         assert _rows(adapter._receipt_store, "ada", "m-x") == []
 
     def test_turn_completed_via_processing_hook(self, tmp_path):
