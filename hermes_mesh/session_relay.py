@@ -907,6 +907,32 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
 
     task_id = task_id or str(uuid.uuid4())
 
+    # ── receipt/1 · the predecessor check runs BEFORE the lease claim ──────────
+    # §A8: while OUR last send to this peer still asks for a reply and has not
+    # been processed (delivered/turn_started, younger than T), a new send is
+    # refused here — before open_threads.claim() mints a lease and before
+    # threads.record() could pin a close on a message that never leaves the
+    # box. `unknown` always passes; the only exemption is a genuine terminator
+    # (reply=end AND anchored on ref/thread AND action=info — the E-BUSY repair
+    # instructs exactly that shape, and a terminable thread must always be
+    # closable). An unanchored reply=end is blocked like any other send.
+    from . import receipts as _receipts
+
+    try:
+        _block_max_age = _receipts.predecessor_block_max_age_s(mesh_extra())
+    except ValueError as exc:
+        return {"error": str(exc), "task_id": task_id}
+    _terminator = reply == "end" and action == "info" and bool(ref or thread)
+    _pred_answer = _receipts.query_predecessor(
+        agent, from_agent, extra=mesh_extra()
+    )
+    _predecessor = _receipts.predecessor_view(_pred_answer, agent)
+    if _receipts.is_blocked(
+        terminator=_terminator, answer=_pred_answer, max_age_s=_block_max_age
+    ):
+        _meter(action, reply, agent, task_id, "refused")
+        return _receipts.predecessor_refusal(agent, _pred_answer, _block_max_age)
+
     # ── H3 · busy gate: CLAIM the door before the message leaves the box ────────
     # One open thread per recipient. Same peer is never refused — it merges into the
     # open thread with attribution. Notices (reply=no) and terminators (reply=end) are
@@ -1164,6 +1190,8 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
         response = {
             "error": f"Webhook to agent '{agent}' failed after {_DELIVERY_RETRIES} attempts",
             "task_id": task_id,
+            # The send WAS allowed past the gate — §A7 reports what it saw.
+            "predecessor": _predecessor,
         }
         if reply == "end":
             response["lease_released"] = release_not_attempted
@@ -1244,6 +1272,9 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
         "message_id": delivery_id,
         "agent": agent,
         "gateway_delivery": True,
+        # §A7: what the pre-send receipt query saw — nulls on absent/unknown;
+        # the outbox-queued path above carries none by design.
+        "predecessor": _predecessor,
     }
     if reply == "end":
         # SPEC §4.1: report the absolute path actually consulted, every time.
@@ -1395,12 +1426,76 @@ def handle_mesh_register(args: dict | None = None, **kwargs) -> dict:
 
 
 def handle_mesh_health(args: dict | None = None, **kwargs) -> dict:
-    """Return mesh health and metrics summary."""
+    """Return mesh health and metrics summary.
+
+    receipt/1: surfaces `receipt_protocol`, `receipt_endpoint`, and the
+    write-failure count. `status` degrades while that count is nonzero — a
+    receipt write that failed means rows a query cannot positively confirm.
+    ``action="clear-receipt-failures"`` clears the durable marker first, then
+    the in-memory floor — in-gateway only (a CLI call zeroes no live seat).
+    """
+    merged = dict(args) if args else {}
+    merged.update(kwargs)
+    from . import receipts as _receipts
+    if merged.get("action") == "clear-receipt-failures":
+        result = _receipts.clear_receipt_failures()
+        if "error" in result:
+            return result
+        count, _last_at = _receipts.write_failure_state()
+        return {"cleared": True, "receipt_write_failures": count}
     from . import identity as _identity
     metrics = get_metrics_summary()
     metrics["identity_cache_size"] = len(_identity._IDENTITY_CACHE)
     metrics["outbox_count"] = outbox.outbox_count()
-    return {"status": "healthy", "metrics": metrics}
+    failures, _last_at = _receipts.write_failure_state()
+    return {
+        "status": "degraded" if failures > 0 else "healthy",
+        "receipt_protocol": _receipts.PROTOCOL,
+        "receipt_endpoint": _receipts.ENDPOINT_PATH,
+        "receipt_write_failures": failures,
+        "metrics": metrics,
+    }
+
+
+def handle_mesh_receipt(args: dict | None = None, **kwargs) -> dict:
+    """Ask a peer for its receipt on a message this seat sent (receipt/1 §A6.3).
+
+    Args:
+        agent: the peer to ask (required).
+        message_id: the message to ask about; omitted = the peer's `latest`
+            row for this seat (the pre-send predecessor shape).
+    """
+    merged = dict(args) if args else {}
+    merged.update(kwargs)
+    try:
+        agent = _validate_agent_name(str(merged.get("agent") or ""))
+    except ValueError as e:
+        return {"error": str(e)}
+    message_id = merged.get("message_id")
+    if message_id is not None:
+        message_id = str(message_id)
+        if not message_id:
+            return {"error": "'message_id' must be a non-empty string"}
+    try:
+        from_agent = _validate_agent_name(os.getenv("MESH_AGENT_NAME", "hermes-agent"))
+    except ValueError as e:
+        return {"error": f"Invalid sender name: {e}"}
+    from . import auth
+    from . import receipts as _receipts
+    target_url, error = auth.resolve_target(agent)
+    if error:
+        return {"answer": "unknown", "target_agent": agent, "error": error}
+    signing_material, error = auth.resolve_sender(from_agent, mesh_extra())
+    if error:
+        return {"answer": "unknown", "target_agent": agent, "error": error}
+    return _receipts.query_peer_receipt(
+        target_url,
+        from_agent,
+        signing_material,
+        agent,
+        message_id=message_id,
+        allow_loopback=_webhook_allow_loopback() or _is_local_url(target_url),
+    )
 
 
 def handle_mesh_refresh_identities(args: dict | None = None, **kwargs) -> dict:

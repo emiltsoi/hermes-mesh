@@ -93,6 +93,17 @@ def validate_config(config) -> bool:
             "use INSECURE_NO_AUTH only on loopback for local testing"
         )
         return False
+    # receipt/1 §A8: the predecessor-block window has a floor. Logs and returns
+    # False — the convention here is never to raise out of validate_config.
+    try:
+        from .receipts import predecessor_block_max_age_s
+
+        predecessor_block_max_age_s(config.extra)
+    except ValueError as exc:
+        logger.error("Hermes Mesh: %s", exc)
+        return False
+    except Exception:  # noqa: BLE001 — a bad extra must not kill validation
+        pass
     return True
 
 
@@ -130,6 +141,7 @@ def register(ctx) -> None:
         handle_mesh_health,
         handle_mesh_list,
         handle_mesh_publish,
+        handle_mesh_receipt,
         handle_mesh_refresh_identities,
         handle_mesh_register,
         handle_mesh_send,
@@ -223,14 +235,49 @@ def register(ctx) -> None:
         schema={
             "name": "mesh_health",
             "description": (
-                "Return mesh health and metrics summary."
+                "Return mesh health and metrics summary, including the "
+                "delivery-receipt write-failure count (status is 'degraded' "
+                "while it is nonzero). action='clear-receipt-failures' clears it."
             ),
             "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "Optional: 'clear-receipt-failures' clears the durable receipt failure marker and the in-process counter.",
+                    },
+                },
             },
         },
         handler=_json_dump_handler(_mesh_health_with_build),
+    )
+
+    ctx.register_tool(
+        name="mesh_receipt",
+        toolset="mesh",
+        schema={
+            "name": "mesh_receipt",
+            "description": (
+                "Ask a peer for its delivery receipt on a message this seat "
+                "sent (receipt/1). Returns answer=state|absent|unknown; with "
+                "no message_id, asks for the peer's latest row from you."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Name of the mesh peer to ask",
+                    },
+                    "message_id": {
+                        "type": "string",
+                        "description": "Optional message id to ask about; omitted = the peer's latest receipt from this seat",
+                    },
+                },
+                "required": ["agent"],
+            },
+        },
+        handler=_json_dump_handler(handle_mesh_receipt),
     )
 
     ctx.register_tool(
