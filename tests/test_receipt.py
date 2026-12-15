@@ -8,10 +8,12 @@ disconnect() drain, the failure counter + health surface, and the mesh_receipt
 tool.
 """
 import asyncio
+import ipaddress
 import json
 import os
 import sys
 import time
+import urllib.error
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -465,6 +467,43 @@ class TestReceiptEndpoint:
             resp = asyncio.run(adapter._handle_receipt_query(req))
         assert resp.status == 401
 
+    def test_body_only_signature_is_401(self, tmp_path):
+        """AC16: a signature over the bare body — the send path's legacy
+        contract — must NOT satisfy this endpoint (§A6.1 forbids the fallback:
+        it replays forever behind a fresh header). Neither 'no timestamp at
+        all' nor 'body-only sig under a fresh timestamp' gets past auth; the
+        send-path contract (ts\\n<body>) fails too — method, path and asker
+        are bound into the receipt signing input."""
+        adapter = self._secure_adapter(tmp_path)
+        private_pem, pub = _keypair(tmp_path, "ada")
+        body = json.dumps({"message_id": "m1", "target_agent": "ada"}).encode()
+        sig = mesh_auth.sign_ed25519(private_pem, body)
+        with _identity_patch(pub, "ada"):
+            req = MagicMock()
+            req.read = AsyncMock(return_value=body)
+            req.headers = {"X-Mesh-From": "ada", "X-Mesh-Signature": sig}
+            assert asyncio.run(adapter._handle_receipt_query(req)).status == 401
+
+            ts = str(int(time.time()))
+            req2 = MagicMock()
+            req2.read = AsyncMock(return_value=body)
+            req2.headers = {
+                "X-Mesh-From": "ada",
+                "X-Mesh-Timestamp": ts,
+                "X-Mesh-Signature": sig,
+            }
+            assert asyncio.run(adapter._handle_receipt_query(req2)).status == 401
+
+            send_sig = mesh_auth.sign_ed25519(private_pem, f"{ts}\n".encode() + body)
+            req3 = MagicMock()
+            req3.read = AsyncMock(return_value=body)
+            req3.headers = {
+                "X-Mesh-From": "ada",
+                "X-Mesh-Timestamp": ts,
+                "X-Mesh-Signature": send_sig,
+            }
+            assert asyncio.run(adapter._handle_receipt_query(req3)).status == 401
+
     def test_no_pubkey_for_asker_is_401(self, tmp_path):
         adapter = self._secure_adapter(tmp_path)
         req, _ = _signed_receipt_request(
@@ -695,6 +734,92 @@ class TestPredecessorBlock:
         )
         assert "error" in result and "60" in result["error"]
 
+    @pytest.mark.parametrize("key", ["force", "override", "bypass"])
+    def test_no_bypass_parameter(self, tmp_path, key):
+        """AC12: there is no way through the block but a different recipient —
+        force/override/bypass each die at the args allowlist, before any peer
+        is resolved or a byte leaves the box (§A8.1)."""
+        from hermes_mesh.session_relay import handle_mesh_send
+        with patch("hermes_mesh.session_relay._pinned_request") as pinned:
+            result = handle_mesh_send(
+                {"message": "hi", "agent": "vera", "action": "info",
+                 "reply": "no", key: True}
+            )
+        assert result.get("unknown_argument") == key
+        assert "unknown argument" in result["error"]
+        pinned.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# the query client — every failure folds to `unknown` (§A5, §A6.3)
+# ---------------------------------------------------------------------------
+
+class TestPeerQueryFolds:
+    """AC14: 404 / 429 / 5xx / timeout / transport, an unrecognised protocol,
+    and an unparseable body each fold to `unknown` — never raise, never block."""
+
+    def _query(self, tmp_path, *, side_effect=None, return_value=None):
+        private_pem, _ = _keypair(tmp_path, "ada")
+        pinned = MagicMock()
+        if side_effect is not None:
+            pinned.side_effect = side_effect
+        else:
+            pinned.return_value = return_value
+        resolved = (
+            "http://peer.example/mesh/receipt",
+            [ipaddress.ip_address("203.0.113.5")],
+        )
+        with patch(
+            "hermes_mesh.session_relay._resolve_target_url", return_value=resolved
+        ), patch("hermes_mesh.session_relay._pinned_request", pinned):
+            result = _receipts.query_peer_receipt(
+                "http://peer.example/mesh/receive", "ada", private_pem, "vera",
+                message_id="m1",
+            )
+        return result, pinned
+
+    @pytest.mark.parametrize("code", [404, 429, 500, 503])
+    def test_http_error_folds_to_unknown(self, tmp_path, code):
+        err = urllib.error.HTTPError(
+            "http://peer.example/mesh/receipt", code, "err", {}, None
+        )
+        result, _ = self._query(tmp_path, side_effect=err)
+        assert result["answer"] == "unknown"
+        assert result["error"] == f"http-{code}"
+        assert result["target_agent"] == "vera"
+
+    def test_timeout_folds_to_unknown(self, tmp_path):
+        result, _ = self._query(tmp_path, side_effect=TimeoutError("timed out"))
+        assert result["answer"] == "unknown"
+        assert result["error"]
+
+    def test_unrecognised_protocol_folds_to_unknown(self, tmp_path):
+        body = json.dumps(
+            {"answer": "state", "state": "delivered", "protocol": "receipt/2"}
+        ).encode()
+        result, _ = self._query(tmp_path, return_value=body)
+        assert result["answer"] == "unknown"
+        assert result["error"] == "protocol"
+
+    def test_unparseable_body_folds_to_unknown(self, tmp_path):
+        for blob in (b"not json{{{", b"[1,2,3]"):
+            result, _ = self._query(tmp_path, return_value=blob)
+            assert result["answer"] == "unknown"
+            assert result["error"] == "unparseable"
+
+    def test_bad_answer_value_folds_to_unknown(self, tmp_path):
+        body = json.dumps({"answer": "read", "protocol": "receipt/1"}).encode()
+        result, _ = self._query(tmp_path, return_value=body)
+        assert result["answer"] == "unknown"
+        assert result["error"] == "bad-answer"
+
+    def test_valid_answer_passes_through(self, tmp_path):
+        body = json.dumps(
+            {"answer": "absent", "protocol": "receipt/1", "target_agent": "vera"}
+        ).encode()
+        result, _ = self._query(tmp_path, return_value=body)
+        assert result["answer"] == "absent"
+
 
 # ---------------------------------------------------------------------------
 # the intake write sites — delivered / turn_* / drain / reconcile
@@ -724,6 +849,38 @@ class TestWriteSites:
         resp = asyncio.run(adapter._handle_mesh(req))
         assert resp.status == 202
         assert _rows(adapter._receipt_store, "ada", "m-dsn")[0]["kind"] == "dsn"
+
+    def test_coalesced_dsn_keeps_kind_through_fan_out(self, tmp_path):
+        """AC15: a DSN held in the coalescing window is a DSN on every row it
+        earns — intake's `delivered` AND the digest's turn rows. kind must ride
+        the pending item (coalesce.add) or the fan-out would re-tag it a
+        message and leak it into `latest`."""
+        adapter = _adapter(
+            tmp_path, coalesce={"enabled": True, "dir": str(tmp_path / "p")}
+        )
+        req = _mesh_request(
+            {"from": "ada", "text": _envelope(msg_id="m-dsn", reply="no")},
+            headers={
+                "X-Mesh-Timestamp": str(time.time()),
+                "X-Mesh-DSN": "1",
+            },
+        )
+        resp = asyncio.run(adapter._handle_mesh(req))
+        assert resp.status == 202
+
+        adapter._flush_coalesced("ada")
+        event = adapter._mesh_inbox.get_nowait()
+        _install_turn_stubs(adapter, outcome=SimpleNamespace(value="success"))
+        asyncio.run(adapter._process_mesh_event(event))
+
+        rows = _rows(adapter._receipt_store, "ada", "m-dsn")
+        assert [r["state"] for r in rows] == [
+            "delivered", "turn_started", "turn_completed"
+        ]
+        assert all(r["kind"] == "dsn" for r in rows)
+        # and the consequence that matters: a DSN can never be `latest`
+        adapter._receipt_store.sync("ada")
+        assert adapter._receipt_store.latest_delivered_id("ada", "ada") is None
 
     def test_coalesced_delivery_writes_delivered(self, tmp_path):
         adapter = _adapter(tmp_path, coalesce={"enabled": True, "dir": str(tmp_path / "p")})
@@ -947,6 +1104,31 @@ class TestHealthAndTool:
         assert result["cleared"] is True
         assert result["receipt_write_failures"] == 0
         assert handle_mesh_health()["status"] == "healthy"
+
+    def test_clear_receipt_failures_oserror_keeps_floor(self, tmp_path):
+        """AC19: an OSError unlinking the durable marker is reported as an
+        error — never {"cleared": true} — and the in-memory floor stands
+        (§A5.2: the durable clear is attempted BEFORE the memory zero, so a
+        failed unlink must not fake success)."""
+        adapter = _adapter(tmp_path)
+        from hermes_mesh.session_relay import handle_mesh_health
+        store = adapter._receipt_store
+        store._note_write_failure()
+        store._write_failures = 3
+        # A directory at the marker path makes the real unlink() raise OSError.
+        marker = store._marker_path()
+        marker.unlink()
+        marker.mkdir()
+
+        result = handle_mesh_health({"action": "clear-receipt-failures"})
+        assert "error" in result
+        assert "cleared" not in result
+        assert store._write_failures == 3
+        assert store._last_failure_at > 0
+        # the failure is still on the health surface — nothing was swept away
+        health = handle_mesh_health()
+        assert health["receipt_write_failures"] == 3
+        assert health["status"] == "degraded"
 
     def test_mesh_receipt_tool_queries_peer(self, tmp_path, monkeypatch):
         monkeypatch.setenv("MESH_AGENT_NAME", "ada")
