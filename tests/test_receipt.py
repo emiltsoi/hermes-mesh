@@ -359,6 +359,22 @@ class TestReceiptAnswer:
         # even though the turn_completed row (2030) looks newer.
         assert body["answer"] == "unknown"
 
+    def test_absent_under_unconfirmed_failures_is_unknown(self, tmp_path):
+        """AC13: a nonzero failure count means the missing row may BE the lost
+        append — `absent` needs positive confirmation too: a write in THIS
+        agent's file provably newer than the last failure."""
+        store = ReceiptStore(str(tmp_path))
+        store._note_write_failure()
+        status, body = _receipts.receipt_answer(store, "ada", "ada", message_id="ghost")
+        assert body["answer"] == "unknown"
+        # A row appended AFTER the failure proves writes land — absence is real.
+        store2 = ReceiptStore(str(tmp_path / "s2"))
+        store2._note_write_failure()
+        time.sleep(0.01)   # `at` is ms-granular; same-ms is conservatively unconfirmed
+        store2.append("ada", message_id="kept", sender="ada", state="delivered")
+        status, body = _receipts.receipt_answer(store2, "ada", "ada", message_id="ghost")
+        assert body["answer"] == "absent"
+
     def test_latest_returns_latest_delivered_state(self, tmp_path):
         store = ReceiptStore(str(tmp_path))
         store.append("ada", message_id="m1", sender="ada", state="delivered")
@@ -605,7 +621,7 @@ class TestPredecessorBlock:
         )
         assert result.get("status") == "delivered"
         assert result["predecessor"]["age_s"] == 901
-        assert result["predecessor"]["state"] == "state"
+        assert result["predecessor"]["state"] == "delivered"
 
     def test_genuine_terminator_is_exempt(self, tmp_path):
         """reply=end anchored on ref, action=info — the E-BUSY repair shape."""
@@ -647,7 +663,7 @@ class TestPredecessorBlock:
         pred = result["predecessor"]
         assert pred["message_id"] == "m1"
         assert pred["session"] == "s1"
-        assert pred["state"] == "state"
+        assert pred["state"] == "turn_completed"
         assert pred["age_s"] == 100
         assert pred["target_agent"] == "vera"
 

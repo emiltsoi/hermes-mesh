@@ -120,6 +120,7 @@ class ReceiptStore:
         self._corrupt: set[str] = set()
         self._by_id: dict[str, list[dict]] = {}
         self._delivered_seq: list[tuple] = []
+        self._newest_at = 0.0          # newest parseable `at` in this agent's file
 
     @property
     def root(self) -> Path:
@@ -299,6 +300,9 @@ class ReceiptStore:
         if not isinstance(mid, str) or not mid or state not in _STATES:
             raise ValueError("receipt row is missing message_id or a valid state")
         self._by_id.setdefault(mid, []).append(row)
+        at = _parse_at(row.get("at"))
+        if at is not None:
+            self._newest_at = max(self._newest_at, at)
         if state == "delivered" and row.get("kind") != "dsn":
             self._delivered_seq.append((row.get("sender"), mid))
 
@@ -316,6 +320,7 @@ class ReceiptStore:
             self._corrupt = set()
             self._by_id = {}
             self._delivered_seq = []
+            self._newest_at = 0.0
         for path in files:
             name = str(path)
             offset = self._offsets.get(name, 0)
@@ -440,13 +445,21 @@ def receipt_answer(
     if store.corrupt:
         return 200, {**base, "message_id": echoed, "answer": "unknown"}
 
+    # An `absent` answer under a nonzero failure count is itself an overclaim
+    # unless this agent's file can prove it accepted a write after the last
+    # failure — the lost append could BE the row being asked about.
+    def _absent() -> tuple:
+        if failures > 0 and store._newest_at <= last_failure_at:
+            return 200, {**base, "message_id": echoed, "answer": "unknown"}
+        return 200, {**base, "message_id": echoed, "answer": "absent"}
+
     if latest:
         mid = store.latest_delivered_id(agent, asker)
         if mid is None:
-            return 200, {**base, "message_id": None, "answer": "absent"}
+            return _absent()
         rows = store.rows_for(agent, mid)
         if not rows:
-            return 200, {**base, "message_id": None, "answer": "absent"}
+            return _absent()
         if failures > 0:
             # A `latest` query is confirmed by the SELECTED MESSAGE'S
             # `delivered` row — never its latest row, or a finished older
@@ -461,7 +474,7 @@ def receipt_answer(
 
     rows = store.rows_for(agent, message_id)
     if not rows:
-        return 200, {**base, "message_id": message_id, "answer": "absent"}
+        return _absent()
     if failures > 0:
         at = _parse_at(rows[-1].get("at"))
         if at is None or at <= last_failure_at:
@@ -616,10 +629,14 @@ def predecessor_view(answer: dict, agent: str) -> dict:
         "ambiguous": False,
     }
     if answer.get("answer") == "state":
+        # §A7 `state` carries the folded receipt state (delivered/turn_started/
+        # turn_completed/turn_aborted); `absent`/`unknown` are the envelope's
+        # degenerate answers, not row states.
         view.update(
             {
                 "message_id": answer.get("message_id"),
                 "session": answer.get("session"),
+                "state": answer.get("state"),
                 "age_s": answer.get("age_s"),
                 "ambiguous": bool(answer.get("ambiguous")),
             }
