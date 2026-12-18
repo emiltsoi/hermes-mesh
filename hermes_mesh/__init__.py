@@ -395,6 +395,41 @@ def register(ctx) -> None:
                             "an override. The pending marker otherwise only warns — never refuses a send."
                         ),
                     },
+                    "about": {
+                        "type": "string",
+                        "description": (
+                            "Optional only-when-advertised object reference, <path>@<sha256> "
+                            "(mesh-standing, standing/1 §A2): repo-root-relative path, 64 lowercase "
+                            "hex sha256 of the exact bytes read. Emitted on the envelope only when the "
+                            "peer's latest receipt answer carries standing=standing/1; otherwise omitted."
+                        ),
+                    },
+                    "claim": {
+                        "type": "string",
+                        "description": (
+                            "Optional claim pointer, C-<16 lowercase hex> — a claim id in "
+                            "fleet/registers/claims.jsonl (standing/1 §A3). Emitted only when the "
+                            "peer advertises standing/1."
+                        ),
+                    },
+                    "finding": {
+                        "type": "string",
+                        "description": (
+                            "Optional, literal \"1\" only — marks this message a finding-class report "
+                            "(standing/1 §A4). Counts against the exchange budget of 2 per "
+                            "(unordered pair, about path) — the key says \"pair\" when no about. At "
+                            "the third the send is refused finding_budget_exhausted before delivery; "
+                            "file a WO row about the path, then resend with finding_budget_reset=<WO id>."
+                        ),
+                    },
+                    "finding_budget_reset": {
+                        "type": "string",
+                        "description": (
+                            "Optional WO id (WO-YYYYMMDD-N) — records the §A4.3 reset of this send's "
+                            "budget key (the path's about, or the pair key with no about) and zeroes "
+                            "its count; the send then proceeds. Non-empty string; recorded as given."
+                        ),
+                    },
                 },
                 "required": ["message", "agent", "action", "reply"],
             },

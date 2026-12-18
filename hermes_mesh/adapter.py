@@ -65,6 +65,12 @@ from .common import (
     transport_auth_value as _transport_auth_value,
     validate_envelope_token,
 )
+from mesh_core.envelope import (
+    validate_about as _validate_about,
+    validate_claim as _validate_claim,
+    validate_finding as _validate_finding,
+)
+from mesh_core.exceptions import EnvelopeError as _EnvelopeError
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +88,16 @@ def _envelope_regex() -> re.Pattern:
     side requires them explicitly (mesh-economy required-envelope rule).
     0.1.8 session-selector: [session] + [from_session] are optional tokens
     after [id] (canonical order per the session-selector spec).
+    mesh-standing (WO-20261218-5, §A1): [about] + [claim] + [finding] are
+    optional tokens after [ref], in that canonical order.
     """
     return re.compile(
         r'^\s*\[mesh\](?:\[v:([^\]]+)\])?\[from:([^\]]+)\]\[to:([^\]]+)\]\[id:([^\]]+)\]'
         r'(?:\[session:([^\]]+)\])?'
         r'(?:\[from_session:([^\]]+)\])?'
         r'(?:\[action:([^\]]+)\])?(?:\[reply:([^\]]+)\])?'
-        r'(?:\[ref:([^\]]+)\])?\s*'
+        r'(?:\[ref:([^\]]+)\])?'
+        r'(?:\[about:([^\]]+)\])?(?:\[claim:([^\]]+)\])?(?:\[finding:([^\]]+)\])?\s*'
     )
 
 
@@ -706,6 +715,8 @@ class MeshAdapter(BasePlatformAdapter):
                 self._write_receipt_rows(
                     [event._mesh_receipt], "delivered", session=None
                 )
+                # WO-20261218-5 §A4.1: an accepted finding=1 counts (inbound half).
+                self._note_inbound_finding(parsed, sender, is_dsn)
                 logger.info(
                     "[mesh] coalesced from=%s id=%s pending=%d (one turn once the oldest item is %.0fs old — the window bounds the wait, which is what prevents starvation)",
                     sender, msg_id, held, self._coalesce.window_seconds,
@@ -751,6 +762,8 @@ class MeshAdapter(BasePlatformAdapter):
         # a QueueFull refusal above must not mint a row that says we hold mail
         # we are about to tell the sender we dropped.
         self._write_receipt_rows([event._mesh_receipt], "delivered", session=None)
+        # WO-20261218-5 §A4.1: an accepted finding=1 counts (inbound half).
+        self._note_inbound_finding(parsed, sender, is_dsn)
         return web.json_response(
             {"status": "accepted", "delivery_id": msg_id},
             status=202,
@@ -851,6 +864,12 @@ class MeshAdapter(BasePlatformAdapter):
             status, answer = _receipts.receipt_answer(
                 self._receipt_store, target_agent, asker, latest=True
             )
+            # mesh-standing §A5 surface 2: the standing advert rides on the
+            # pre-send `latest` answer — the surface a sender already reads on
+            # every send. A sender adds about/claim/finding only when it sees
+            # `standing: "standing/1"` here (§A6).
+            if isinstance(answer, dict):
+                answer = {**answer, "standing": "standing/1"}
             return web.json_response(answer, status=status)
         message_id = payload["message_id"]
         if not isinstance(message_id, str) or not message_id:
@@ -923,6 +942,26 @@ class MeshAdapter(BasePlatformAdapter):
                     "[mesh] receipt %s write failed for %s: %s",
                     state, ctx.get("message_id"), exc,
                 )
+
+    def _note_inbound_finding(self, parsed: Optional[dict], sender: str, is_dsn: bool) -> None:
+        """§A4.1 inbound half: an inbound ``finding=1`` message counts against the
+        UNORDERED pair budget for ``(sender, path)`` — the same key this seat's own
+        outbound findings increment, so the count is identical from either seat's
+        view. A DSN never carries ``finding=1`` and never counts. Best-effort: a
+        budget write failure is loud but must never break an inbound delivery.
+        """
+        if not isinstance(parsed, dict):
+            return
+        if is_dsn or parsed.get("finding") != "1":
+            return
+        try:
+            from . import finding_budget as _finding_budget
+
+            about = parsed.get("about")
+            path = about.rpartition("@")[0] if isinstance(about, str) and about else None
+            _finding_budget.record_finding(sender, path)
+        except Exception as exc:  # noqa: BLE001 — never break delivery
+            logger.warning("[mesh] inbound finding-budget record failed: %s", exc)
 
     def _reconcile_receipts(self) -> None:
         """Close receipt rows a crash left open (SPEC §B4/B5).
@@ -1135,7 +1174,7 @@ class MeshAdapter(BasePlatformAdapter):
         if not m:
             return None, web.json_response({"status": "bad request"}, status=400)
 
-        _version, sender, recipient, msg_id, session, from_session, action, reply, ref = m.groups()
+        _version, sender, recipient, msg_id, session, from_session, action, reply, ref, about, claim, finding = m.groups()
 
         try:
             sender = _validate_agent_name(sender)
@@ -1185,6 +1224,17 @@ class MeshAdapter(BasePlatformAdapter):
         else:
             ref = None
 
+        # mesh-standing (WO-20261218-5 §A1–§A3): the three reference tokens are
+        # optional on every message; a malformed value rejects the envelope, as
+        # for any bad token (§A6: strict parsers fail closed).
+        try:
+            about = _validate_about(about) if about is not None else None
+            claim = _validate_claim(claim) if claim is not None else None
+            finding = _validate_finding(finding) if finding is not None else None
+        except _EnvelopeError as exc:
+            logger.warning("[mesh] Invalid envelope standing token: %s", exc)
+            return None, web.json_response({"status": "bad request"}, status=400)
+
         body_text = text[m.end():].lstrip()
         return {
             "sender": sender,
@@ -1195,6 +1245,9 @@ class MeshAdapter(BasePlatformAdapter):
             "ref": ref,
             "session": session,
             "from_session": from_session,
+            "about": about,
+            "claim": claim,
+            "finding": finding,
             "body_text": body_text,
         }, None
 

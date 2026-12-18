@@ -735,6 +735,12 @@ _SEND_ARG_KEYS = frozenset(
         # WO-20261215-2: recorded explicit override of a pending reply=yes
         # obligation (non-empty string reason — empty/whitespace is not an override).
         "override_pending",
+        # WO-20261218-5 (standing/1, §A1–§A4): the three optional reference
+        # tokens and the §A4.3 WO-row reset of a finding-budget key.
+        "about",
+        "claim",
+        "finding",
+        "finding_budget_reset",
     }
 )
 
@@ -836,6 +842,14 @@ def _handle_mesh_send_impl(
             releases the lease it names; distinct from ref, which names the
             message being answered.
         task_id: Optional task ID override (auto-generated if omitted).
+        about: Optional ``<path>@<sha256>`` — the object at a revision this
+            message is about (standing/1 §A2; sent only when the peer
+            advertises standing/1 on its pre-send receipt answer).
+        claim: Optional ``C-<16 hex>`` — a claim id in fleet/registers/claims.jsonl.
+        finding: Optional — literal ``"1"`` marks this a finding-class report; it
+            counts against the §A4 budget (2 per unordered pair + path).
+        finding_budget_reset: Optional WO id (``WO-YYYYMMDD-N``) — records the
+            §A4.3 reset of this send's budget key and zeroes its count.
 
     Returns:
         {task_id, state, status, delivery, agent, gateway_delivery}
@@ -946,6 +960,81 @@ def _handle_mesh_send_impl(
         return {"error": f"Invalid sender name: {e}"}
 
     task_id = task_id or str(uuid.uuid4())
+
+    # ── WO-20261218-5 · standing/1: the three tokens and the §A4 exchange budget ──
+    # The budget check is LOCAL and runs BEFORE the §A8 receipt query and before
+    # any delivery: budget 2 per (unordered pair, path) — the `path` part of
+    # `about`, sha ignored; a finding with no `about` keys on the pair alone and
+    # the refusal SAYS SO (`key: "pair"`). At the third the channel changes, not
+    # the outcome: the §A4.3 refusal is the prompt to a WO row, nothing is sent.
+    from mesh_core.envelope import (
+        validate_about as _validate_about,
+        validate_claim as _validate_claim,
+    )
+    from mesh_core.exceptions import EnvelopeError as _EnvelopeError
+
+    _about_raw = merged.get("about")
+    _about = None
+    if isinstance(_about_raw, str) and _about_raw.strip():
+        try:
+            _about = _validate_about(_about_raw.strip())
+        except _EnvelopeError as exc:
+            # §A2: a path that cannot be carried in a token — the message carries
+            # NO about and degrades to the pair key (§A4.2), never a bad envelope.
+            logger.warning("[mesh_send] dropping invalid about %r: %s", _about_raw, exc)
+    _claim_raw = merged.get("claim")
+    _claim = None
+    if isinstance(_claim_raw, str) and _claim_raw.strip():
+        try:
+            _claim = _validate_claim(_claim_raw.strip())
+        except _EnvelopeError as exc:
+            logger.warning("[mesh_send] dropping invalid claim %r: %s", _claim_raw, exc)
+    _finding_raw = merged.get("finding")
+    _finding = (
+        _finding_raw is True
+        or _finding_raw == 1
+        or (isinstance(_finding_raw, str) and _finding_raw.strip() == "1")
+    )
+    if _finding_raw not in (None, "", False, 0) and not _finding:
+        logger.warning(
+            "[mesh_send] finding=%r is not literal 1 — not a finding-class message",
+            _finding_raw,
+        )
+    _finding_path = _about.rpartition("@")[0] if _about else None
+    _finding_key = "pair-path" if _finding_path is not None else "pair"
+
+    _reset_raw = merged.get("finding_budget_reset")
+    _reset_wo = _reset_raw.strip() if isinstance(_reset_raw, str) else ""
+
+    from . import finding_budget as _finding_budget
+
+    # §A4.3 reset — an explicit, recorded act: append {peer, path|null, at, wo_id}
+    # and zero that key's count; the send then proceeds. A whitespace-only wo_id
+    # is NOT a reset (as override_pending: an empty value overrides nothing).
+    if _reset_wo:
+        _finding_budget.reset(agent, _finding_path, _reset_wo)
+    elif _reset_raw not in (None, ""):
+        logger.warning(
+            "[mesh_send] finding_budget_reset=%r is not a non-empty WO id — ignored",
+            _reset_raw,
+        )
+    if _finding:
+        _finding_count = _finding_budget.count_for(agent, _finding_path)
+        if _finding_count >= _finding_budget.LIMIT:
+            _meter(action, reply, agent, task_id, "refused")
+            return {
+                "error": "finding_budget_exhausted",
+                "target_agent": agent,
+                "path": _finding_path,
+                "key": _finding_key,
+                "count": _finding_count,
+                "limit": _finding_budget.LIMIT,
+                "nothing_sent": True,
+                "hint": (
+                    "file a WO row about this path at the ledger door (:8892), "
+                    "then resend with finding_budget_reset=<WO id>"
+                ),
+            }
 
     # ── receipt/1 · the predecessor check runs BEFORE the lease claim ──────────
     # §A8: while OUR last send to this peer still asks for a reply and has not
@@ -1117,6 +1206,21 @@ def _handle_mesh_send_impl(
     header += f"[action:{action}][reply:{reply}]"
     if ref:
         header += f"[ref:{ref}]"
+    # §A6 version skew: the three standing/1 tokens travel ONLY when the peer
+    # advertises standing/1 on the pre-send `latest` receipt answer — the answer
+    # dict this send already holds (`_pred_answer`). Absent, unknown, or any
+    # other value → the three tokens are OMITTED: a message without them is
+    # always valid; one with them is rejected by a strict parser that predates
+    # this spec. `receipts.query_peer_receipt` returns the answer whole — no
+    # change there.
+    _standing = _pred_answer.get("standing") if isinstance(_pred_answer, dict) else None
+    if _standing == "standing/1":
+        if _about:
+            header += f"[about:{_about}]"
+        if _claim:
+            header += f"[claim:{_claim}]"
+        if _finding:
+            header += "[finding:1]"
     padded_message = f"{header} {message}"
 
     # Part 1: Webhook to target
@@ -1236,6 +1340,13 @@ def _handle_mesh_send_impl(
                 _pending_replies.note_sent(task_id, agent, action=action, thread=thread)
             except Exception as exc:  # noqa: BLE001 — a marker must never break a send
                 logger.warning("[mesh] pending-reply note (unconfirmed) failed: %s", exc)
+        # WO-20261218-5 §A4.1: UNCONFIRMED is an acceptance — the count increments
+        # for a message accepted for delivery (delivered or unconfirmed, the same
+        # acceptance receipt/1 uses). A hard failure/refusal never counts.
+        if _finding and error == UNCONFIRMED:
+            from . import finding_budget as _finding_budget
+
+            _finding_budget.record_finding(agent, _finding_path)
         dsn_to = agent if ref else from_agent
         _send_delivery_error(
             from_agent,
@@ -1340,6 +1451,12 @@ def _handle_mesh_send_impl(
             _pending_replies.note_sent(task_id, agent, action=action, thread=thread)
         except Exception as exc:  # noqa: BLE001 — a marker must never break a send
             logger.warning("[mesh] pending-reply note failed: %s", exc)
+    # WO-20261218-5 §A4.1: a delivered finding=1 message is an accepted message —
+    # the count increments here, and only here (the failed path returns above).
+    if _finding:
+        from . import finding_budget as _finding_budget
+
+        _finding_budget.record_finding(agent, _finding_path)
     _meter(action, reply, agent, delivery_id or task_id, "delivered")
     response = {
         "task_id": task_id,
@@ -1511,11 +1628,18 @@ def handle_mesh_health(args: dict | None = None, **kwargs) -> dict:
     receipt write that failed means rows a query cannot positively confirm.
     ``action="clear-receipt-failures"`` clears the durable marker first, then
     the in-memory floor — in-gateway only (a CLI call zeroes no live seat).
+
+    mesh-standing (§A5): ``standing: "standing/1"`` — this seat implements
+    Part A (the about/claim/finding tokens + the §A4 exchange budget). The
+    finding-budget ledger's write failures surface the same way a marker's do
+    (`finding_budget_write_failures`; ``action="clear-finding-budget-failures"``
+    clears it).
     """
     merged = dict(args) if args else {}
     merged.update(kwargs)
     from . import receipts as _receipts
     from . import pending_replies as _pending_replies
+    from . import finding_budget as _finding_budget
     if merged.get("action") == "clear-receipt-failures":
         result = _receipts.clear_receipt_failures()
         if "error" in result:
@@ -1528,18 +1652,31 @@ def handle_mesh_health(args: dict | None = None, **kwargs) -> dict:
             return result
         pcount, _plast = _pending_replies.write_failure_state()
         return {"cleared": True, "pending_reply_write_failures": pcount}
+    if merged.get("action") == "clear-finding-budget-failures":
+        result = _finding_budget.clear_write_failures()
+        if "error" in result:
+            return result
+        fbcount, _fblast = _finding_budget.write_failure_state()
+        return {"cleared": True, "finding_budget_write_failures": fbcount}
     from . import identity as _identity
     metrics = get_metrics_summary()
     metrics["identity_cache_size"] = len(_identity._IDENTITY_CACHE)
     metrics["outbox_count"] = outbox.outbox_count()
     failures, _last_at = _receipts.write_failure_state()
     pr_failures, _pr_last = _pending_replies.write_failure_state()
+    fb_failures, _fb_last = _finding_budget.write_failure_state()
     return {
-        "status": "degraded" if (failures > 0 or pr_failures > 0) else "healthy",
+        "status": (
+            "degraded"
+            if (failures > 0 or pr_failures > 0 or fb_failures > 0)
+            else "healthy"
+        ),
+        "standing": "standing/1",
         "receipt_protocol": _receipts.PROTOCOL,
         "receipt_endpoint": _receipts.ENDPOINT_PATH,
         "receipt_write_failures": failures,
         "pending_reply_write_failures": pr_failures,
+        "finding_budget_write_failures": fb_failures,
         "metrics": metrics,
     }
 
