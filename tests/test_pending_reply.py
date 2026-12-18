@@ -49,7 +49,7 @@ def _isolate(tmp_path, monkeypatch):
     pr._MEM_LAST_FAILURE_AT = 0.0
 
 
-def _send(tmp_path, args, *, deliver=("dlv-1", None), pred_answer=None):
+def _send(tmp_path, args=None, *, kwargs=None, deliver=("dlv-1", None), pred_answer=None):
     """Drive handle_mesh_send with resolve/deliver patched; canned receipt answer."""
     from hermes_mesh.session_relay import handle_mesh_send
 
@@ -67,7 +67,10 @@ def _send(tmp_path, args, *, deliver=("dlv-1", None), pred_answer=None):
         patch("hermes_mesh.session_relay._deliver_webhook", deliver_mock), \
         patch("hermes_mesh.session_relay._pinned_request", pinned), \
         patch("hermes_mesh.session_relay._float.send"):
-        result = handle_mesh_send(dict(args))
+        if kwargs is not None:
+            result = handle_mesh_send(None, **kwargs)
+        else:
+            result = handle_mesh_send(dict(args or {}))
     return result, deliver_mock
 
 
@@ -309,6 +312,65 @@ def test_whitespace_override_is_not_an_override(tmp_path):
     assert r2["status"] == "delivered"
     assert "overridden" not in r2["pending_reply"]
     assert pr.check("vera")["state"] == "pending"
+
+
+# ---------------------------------------------------------------------------
+# F-A — the echo is the RECORD (apply_override's return), not the argument
+# ---------------------------------------------------------------------------
+
+
+def test_fa_refused_send_never_echoes_overridden(tmp_path):
+    """F-A (1): override_pending on a send refused BEFORE the override block —
+    the impl returns early, apply_override never runs, so no echo."""
+    blocking = {
+        "answer": "state", "state": "delivered", "reply": "yes", "age_s": 41,
+        "message_id": "m1", "session": "s1", "ambiguous": False, "protocol": "receipt/1",
+    }
+    r, dm = _send(
+        tmp_path,
+        {"message": "hi", "agent": "vera", "action": "do", "reply": "yes",
+         "override_pending": "I said so"},
+        pred_answer=blocking,
+    )
+    assert r.get("error") == "predecessor_unprocessed"
+    assert "overridden" not in r["pending_reply"]
+    dm.assert_not_called()
+
+
+def test_fa_override_write_failure_echoes_false_not_true(tmp_path, monkeypatch):
+    """F-A (2): when apply_override returns overridden False (write failed), the
+    echo must not claim true."""
+    r1, _ = _send(tmp_path, {"message": "q1", "agent": "vera", "action": "do", "reply": "yes"})
+    assert pr.check("vera")["state"] == "pending"
+
+    monkeypatch.setattr(
+        pr, "apply_override", lambda peer, reason: {"overridden": False, "cleared": 0}
+    )
+    r2, _ = _send(tmp_path, {
+        "message": "again", "agent": "vera", "action": "info", "reply": "no",
+        "override_pending": "reason",
+    })
+    assert r2["status"] == "delivered"
+    assert r2["pending_reply"].get("overridden") is False
+
+
+def test_fa_override_via_kwargs_applies_and_echoes(tmp_path):
+    """F-A (3): override passed via kwargs reaches the impl's merged and is
+    applied — the echo comes from the record, so it is present."""
+    r1, _ = _send(tmp_path, {"message": "q1", "agent": "vera", "action": "do", "reply": "yes"})
+    assert pr.check("vera")["state"] == "pending"
+
+    r2, _ = _send(
+        tmp_path,
+        None,
+        kwargs={
+            "message": "via kwargs", "agent": "vera", "action": "info", "reply": "no",
+            "override_pending": "via kwargs reason",
+        },
+    )
+    assert r2["status"] == "delivered"
+    assert r2["pending_reply"].get("overridden") is True
+    assert pr.check("vera")["state"] == "clear"
 
 
 # ---------------------------------------------------------------------------

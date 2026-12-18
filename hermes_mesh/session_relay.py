@@ -785,7 +785,9 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
     response as ``pending_reply`` (clear | pending | unknown — state always
     printed: an omitted field would read as clear).
 
-    ``override_pending`` (non-empty string) is echoed as ``overridden: true``.
+    ``overridden: true`` is NOT an arg echo: the impl sets it on this view from
+    what ``apply_override`` actually returned (True only when the record was
+    written), in the one place the override applies.
     """
     from . import pending_replies as _pending_replies
 
@@ -802,16 +804,17 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
             "peer": "",
             "note": "no agent argument — pending-reply check did not run",
         }
-    result = _handle_mesh_send_impl(args, **kwargs)
+    result = _handle_mesh_send_impl(args, _pending_view=view, **kwargs)
     if isinstance(result, dict):
         result.setdefault("pending_reply", view)
-        op = merged.get("override_pending")
-        if isinstance(op, str) and op.strip():
-            view["overridden"] = True
     return result
 
 
-def _handle_mesh_send_impl(args: dict | None = None, **kwargs) -> dict:
+def _handle_mesh_send_impl(
+    args: dict | None = None,
+    _pending_view: dict | None = None,
+    **kwargs,
+) -> dict:
     """Send a session-aware message to a Hermes mesh peer.
 
     Routes the message to the target agent's gateway webhook so the
@@ -979,7 +982,14 @@ def _handle_mesh_send_impl(args: dict | None = None, **kwargs) -> dict:
         try:
             from . import pending_replies as _pending_replies
 
-            _pending_replies.apply_override(agent, _override_reason)
+            _override_out = _pending_replies.apply_override(agent, _override_reason)
+            # F-A: the echo is the RECORD, not the argument — only what
+            # apply_override actually did. A send refused before this block
+            # never reaches here (no echo); a failed write returns overridden
+            # False, and False is what the response carries (the loud counter
+            # already fired).
+            if isinstance(_pending_view, dict):
+                _pending_view["overridden"] = bool(_override_out.get("overridden"))
         except Exception as exc:  # noqa: BLE001 — a marker must never break a send
             logger.warning("[mesh] pending-reply override failed: %s", exc)
 
