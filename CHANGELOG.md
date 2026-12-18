@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+**Pending-reply marker (WO-20261215-2).** §Pending-Reply — after a `reply=yes`, send nothing
+further to that peer until their reply arrives — had no instrument behind it. The sender's own
+record now exists and rides on every `mesh_send` response.
+
+### Added
+
+- **`pending_reply` on every `mesh_send` response** — the sender's three-valued view of an
+  unanswered `reply=yes`: `clear` / `pending` (count, oldest id, age, note) / `unknown`
+  (with the reason in its note). Computed **pre-send** — a reply=yes never answers
+  "pending" because of itself. A failed check reads `unknown`, never `clear`.
+  Warns only — never refuses a send.
+- **The pending ledger** (`<profile>/mesh-pending-replies.json`) — one entry per pending
+  outbound message id, set when a `reply=yes` is delivered (or its delivery is unconfirmed),
+  cleared by an inbound message whose `ref` matches the id (whatever its reply value), by
+  `reply=end` from that peer, or by an explicit recorded `override_pending` reason
+  (append-only). No TTL decay. The outbox retry path sets the marker too when a queued
+  reply=yes is finally delivered.
+- **`mesh_health`** — `pending_reply_write_failures` (mirrors receipt's counter) and
+  `clear-pending-reply-failures`. A marker write failure is loud: warning, counter,
+  durable marker, degraded status.
+
 ## [0.1.31] - 2026-12-16
 
 **Mesh delivery receipt (WO-20261209-3).** A send used to report `delivered` and stop there — the

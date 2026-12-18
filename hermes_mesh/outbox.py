@@ -225,6 +225,20 @@ def _attempt_item(item: dict, extra: dict | None = None) -> bool:
         # The close becomes real when the message arrives, never when queued.
         if anchor:
             _threads.promote(anchor)
+        # WO-20261215-2 F2: a queued reply=yes delivered by the outbox retry sets
+        # the pending-reply marker too — the one path the send seam never sees.
+        try:
+            from . import pending_replies as _pending_replies
+
+            _env = None
+            try:
+                _env = _parse_envelope(envelope)
+            except EnvelopeError:
+                _env = None
+            if _env is not None and _env.reply == "yes":
+                _pending_replies.note_sent(_env.msg_id, to_agent, action=_env.action)
+        except Exception as exc:  # noqa: BLE001 — a marker must never break a send
+            logger.warning("[mesh] outbox pending-reply note failed: %s", exc)
         record_metric("send", "outbox_delivered")
         return True
     if anchor:

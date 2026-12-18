@@ -580,6 +580,21 @@ class MeshAdapter(BasePlatformAdapter):
         # before any dedup record can turn the retry into a 200 duplicate.
         is_dsn = self._is_dsn_request(request, text)
 
+        # WO-20261215-2: an inbound message whose ref matches a pending reply=yes
+        # id clears that entry — the answer is the ref match, not the reply label;
+        # reply=end also closes the obligation to that peer. A DSN is a
+        # notification, not a reply — it clears nothing.
+        if not is_dsn:
+            try:
+                from . import pending_replies as _pending_replies
+
+                if ref:
+                    _pending_replies.clear_by_ref(ref, sender=sender)
+                if reply == "end":
+                    _pending_replies.clear_for_peer(sender)
+            except Exception as exc:  # noqa: BLE001 — never break inbound delivery
+                logger.warning("[mesh] pending-reply clear failed: %s", exc)
+
         # FR-4: reject inbound replies referencing a closed thread (backstop for
         # non-hermes-mesh peers that lack the outbound guard).
         #

@@ -732,6 +732,9 @@ _SEND_ARG_KEYS = frozenset(
         "task_id",
         "session",
         "from_session",
+        # WO-20261215-2: recorded explicit override of a pending reply=yes
+        # obligation (non-empty string reason — empty/whitespace is not an override).
+        "override_pending",
     }
 )
 
@@ -775,6 +778,40 @@ def _call_shape(**params) -> str:
 
 
 def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
+    """§Pending-Reply compose-time view wrapper (WO-20261215-2).
+
+    Computes the pending-reply check BEFORE the send's own SET (a reply=yes
+    must not answer "pending" because of itself), then rides it on EVERY
+    response as ``pending_reply`` (clear | pending | unknown — state always
+    printed: an omitted field would read as clear).
+
+    ``override_pending`` (non-empty string) is echoed as ``overridden: true``.
+    """
+    from . import pending_replies as _pending_replies
+
+    merged = dict(args) if isinstance(args, dict) else {}
+    if "agent" not in merged and isinstance(kwargs.get("agent"), str):
+        merged["agent"] = kwargs["agent"]
+    peer = merged.get("agent")
+    view: dict
+    if isinstance(peer, str) and peer.strip():
+        view = _pending_replies.check(peer)
+    else:
+        view = {
+            "state": "unknown",
+            "peer": "",
+            "note": "no agent argument — pending-reply check did not run",
+        }
+    result = _handle_mesh_send_impl(args, **kwargs)
+    if isinstance(result, dict):
+        result.setdefault("pending_reply", view)
+        op = merged.get("override_pending")
+        if isinstance(op, str) and op.strip():
+            view["overridden"] = True
+    return result
+
+
+def _handle_mesh_send_impl(args: dict | None = None, **kwargs) -> dict:
     """Send a session-aware message to a Hermes mesh peer.
 
     Routes the message to the target agent's gateway webhook so the
@@ -932,6 +969,19 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
     ):
         _meter(action, reply, agent, task_id, "refused")
         return _receipts.predecessor_refusal(agent, _pred_answer, _block_max_age)
+
+    # WO-20261215-2: recorded explicit override of a pending reply=yes obligation.
+    # Non-empty string only — an empty/whitespace value is NOT an override (no
+    # clear; the send still goes — warn-never-refuse). Scope: this send's peer.
+    _override_raw = merged.get("override_pending")
+    _override_reason = _override_raw.strip() if isinstance(_override_raw, str) else ""
+    if _override_reason:
+        try:
+            from . import pending_replies as _pending_replies
+
+            _pending_replies.apply_override(agent, _override_reason)
+        except Exception as exc:  # noqa: BLE001 — a marker must never break a send
+            logger.warning("[mesh] pending-reply override failed: %s", exc)
 
     # ── H3 · busy gate: CLAIM the door before the message leaves the box ────────
     # One open thread per recipient. Same peer is never refused — it merges into the
@@ -1166,6 +1216,16 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
                 response["lease_released"] = release_not_attempted
             return response
         # Immediate final failure: send DSN to the interested party.
+        # WO-20261215-2 F1: UNCONFIRMED also sets the pending-reply marker — the
+        # message may be out (timeout / arrival token), and a spurious warning is
+        # the cheaper error. Only a hard failure/refusal does not set it.
+        if reply == "yes" and error == UNCONFIRMED:
+            try:
+                from . import pending_replies as _pending_replies
+
+                _pending_replies.note_sent(task_id, agent, action=action, thread=thread)
+            except Exception as exc:  # noqa: BLE001 — a marker must never break a send
+                logger.warning("[mesh] pending-reply note (unconfirmed) failed: %s", exc)
         dsn_to = agent if ref else from_agent
         _send_delivery_error(
             from_agent,
@@ -1262,6 +1322,14 @@ def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
 
     if reply == "end":
         threads.promote(task_id)
+    # WO-20261215-2: a delivered reply=yes creates the §Pending-Reply obligation.
+    if reply == "yes":
+        try:
+            from . import pending_replies as _pending_replies
+
+            _pending_replies.note_sent(task_id, agent, action=action, thread=thread)
+        except Exception as exc:  # noqa: BLE001 — a marker must never break a send
+            logger.warning("[mesh] pending-reply note failed: %s", exc)
     _meter(action, reply, agent, delivery_id or task_id, "delivered")
     response = {
         "task_id": task_id,
@@ -1437,22 +1505,31 @@ def handle_mesh_health(args: dict | None = None, **kwargs) -> dict:
     merged = dict(args) if args else {}
     merged.update(kwargs)
     from . import receipts as _receipts
+    from . import pending_replies as _pending_replies
     if merged.get("action") == "clear-receipt-failures":
         result = _receipts.clear_receipt_failures()
         if "error" in result:
             return result
         count, _last_at = _receipts.write_failure_state()
         return {"cleared": True, "receipt_write_failures": count}
+    if merged.get("action") == "clear-pending-reply-failures":
+        result = _pending_replies.clear_write_failures()
+        if "error" in result:
+            return result
+        pcount, _plast = _pending_replies.write_failure_state()
+        return {"cleared": True, "pending_reply_write_failures": pcount}
     from . import identity as _identity
     metrics = get_metrics_summary()
     metrics["identity_cache_size"] = len(_identity._IDENTITY_CACHE)
     metrics["outbox_count"] = outbox.outbox_count()
     failures, _last_at = _receipts.write_failure_state()
+    pr_failures, _pr_last = _pending_replies.write_failure_state()
     return {
-        "status": "degraded" if failures > 0 else "healthy",
+        "status": "degraded" if (failures > 0 or pr_failures > 0) else "healthy",
         "receipt_protocol": _receipts.PROTOCOL,
         "receipt_endpoint": _receipts.ENDPOINT_PATH,
         "receipt_write_failures": failures,
+        "pending_reply_write_failures": pr_failures,
         "metrics": metrics,
     }
 

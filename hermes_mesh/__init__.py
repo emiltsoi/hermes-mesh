@@ -386,6 +386,15 @@ def register(ctx) -> None:
                         "type": "string",
                         "description": "Optional originating session name (session-selector 0.1.8). The reply copies this as its session — use when replying to a message that carried [from_session:...].",
                     },
+                    "override_pending": {
+                        "type": "string",
+                        "description": (
+                            "Optional recorded override of an unanswered reply=yes to this peer "
+                            "(WO-20261215-2). Non-empty reason string — appended to the pending-reply "
+                            "ledger and clears that peer's pending entries; empty/whitespace is NOT "
+                            "an override. The pending marker otherwise only warns — never refuses a send."
+                        ),
+                    },
                 },
                 "required": ["message", "agent", "action", "reply"],
             },

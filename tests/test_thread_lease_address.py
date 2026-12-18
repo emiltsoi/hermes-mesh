@@ -37,6 +37,7 @@ import pytest
 
 from hermes_mesh import open_threads as ot
 from hermes_mesh import threads
+from hermes_mesh import session_relay
 from hermes_mesh.session_relay import handle_mesh_send
 
 
@@ -449,7 +450,7 @@ def _default_before_release_try(**overrides):
     release ``try`` — after the assignment, before anything is attempted.
     """
     function = ast.parse(
-        textwrap.dedent(inspect.getsource(handle_mesh_send))
+        textwrap.dedent(inspect.getsource(session_relay._handle_mesh_send_impl))
     ).body[0]
     default = next(
         node
@@ -465,13 +466,13 @@ def _default_before_release_try(**overrides):
         for node in function.body
         if isinstance(node, ast.Try) and node.lineno > default.lineno
     )
-    first_line = handle_mesh_send.__code__.co_firstlineno
+    first_line = session_relay._handle_mesh_send_impl.__code__.co_firstlineno
     read_line = first_line + release_try.lineno - 1
     observed = {}
     previous = sys.gettrace()
 
     def tracer(frame, event, _arg):
-        if frame.f_code is not handle_mesh_send.__code__:
+        if frame.f_code is not session_relay._handle_mesh_send_impl.__code__:
             return None
         if event == "line" and frame.f_lineno == read_line:
             observed["value"] = frame.f_locals["lease_released"]

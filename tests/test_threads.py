@@ -208,6 +208,7 @@ class TestFR1_ReplyEnum:
         })
         assert result == {
             "error": "Invalid reply 'maybe'; must be 'yes', 'no', or 'end'",
+            "pending_reply": {"state": "clear", "peer": "target"},
         }
 
     def test_schema_enum_includes_end_and_documents_terminal(self):
@@ -290,6 +291,7 @@ class TestFR3_OutboundGuard:
         assert result == {
             "error": "THREAD_CLOSED: thread closed by terminal message term-1",
             "hint": "open a new message (no ref) to reach target",
+            "pending_reply": {"state": "clear", "peer": "target"},
         }
         mock_deliver.assert_not_called()
         mock_float.assert_not_called()
@@ -442,6 +444,7 @@ class TestCrossProcessAndDegrade:
         assert result == {
             "error": "THREAD_CLOSED: thread closed by terminal message term-1",
             "hint": "open a new message (no ref) to reach target",
+            "pending_reply": {"state": "clear", "peer": "target"},
         }
         mock_deliver.assert_not_called()
         mock_float.assert_not_called()
