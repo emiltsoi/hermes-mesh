@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-19
+
 **Pending-reply marker (WO-20261215-2).** §Pending-Reply — after a `reply=yes`, send nothing
 further to that peer until their reply arrives — had no instrument behind it. The sender's own
 record now exists and rides on every `mesh_send` response.
