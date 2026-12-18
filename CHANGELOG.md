@@ -4,6 +4,41 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-19
+
+**Mesh standing: the reference tokens and the §A4 exchange budget (WO-20261218-5, SPEC rev 2
+`a2f382a7`).** A message can now name the object it is about and a claim it asserts, and a
+finding-class report is counted per (unordered pair, path): the third is a refusal that asks for a
+WO row, not a lost finding.
+
+### Added
+
+- **Three optional envelope tokens** (`about=<path>@<sha256>`, `claim=C-<16 hex>`, `finding=1`) —
+  canonical order after `ref`; emitted only when the peer advertises `standing/1` on the pre-send
+  `latest` receipt answer (§A6 carrier). `mesh_send` accepts `about`, `claim`, `finding` and
+  `finding_budget_reset`; the schema declares them.
+- **The finding budget** (`hermes_mesh/finding_budget.py`, `<profile>/mesh-finding-budget.json`,
+  `MESH_FINDING_BUDGET_FILE` override) — budget 2 per (unordered pair, path); the key is the
+  `about` path, sha ignored; a finding with no `about` keys on the pair alone and the refusal says
+  `"key": "pair"`. Outbound counts at acceptance (delivered or unconfirmed) and inbound
+  `finding=1` counts under the same key (the unordered half). At the third: the §A4.3
+  `finding_budget_exhausted` refusal, `nothing_sent: true`, nothing delivered. `finding_budget_reset`
+  records the reset `{peer, path|null, at, wo_id}`, zeroes the key, and the send proceeds.
+  Same primitives as pending_replies: flock + atomic replace; a write failure is LOUD (warning,
+  counter, `finding_budget_write_failures`, degraded `status`), never raises into the send path.
+- **`mesh_health`** — `standing: "standing/1"` (§A5), `finding_budget_write_failures`, and
+  `action="clear-finding-budget-failures"`.
+- **The receipt/1 `latest` answer** now carries `standing: "standing/1"` (§A5 surface 2) — the
+  advert a sender reads before adding the three tokens.
+- **Inbound parse** (`adapter.py`) reads and validates the three tokens — a malformed value is a
+  400 rejection — and records the inbound `finding=1` count for (sender, path).
+
+### Changed
+
+- **`mesh-peer-registry>=0.1.13`** — `mesh_core.envelope` gains `about`/`claim`/`finding`
+  (`_KNOWN_TOKENS` 9/10/11), the three validators, build/parse support; unknown tokens stay
+  rejected.
+
 ## [0.1.32] - 2026-12-19
 
 **Pending-reply marker (WO-20261215-2).** §Pending-Reply — after a `reply=yes`, send nothing
