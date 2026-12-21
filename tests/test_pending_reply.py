@@ -175,6 +175,48 @@ def test_adapter_inbound_ref_clears_via_the_wired_path(tmp_path):
     assert pr.check("vera")["state"] == "clear"
 
 
+def test_non_reply_inbound_does_not_clear(tmp_path):
+    """AC3's third clause: a NON-reply inbound from the peer clears nothing.
+
+    A message from the same peer that carries no ref and is not reply=end is
+    not an answer — the pending obligation stands.
+
+    MUTANT (AC3-clause guard): call clear_for_peer(sender) for every inbound
+    (drop the `reply == "end"` condition) -> state goes clear -> red.
+    """
+    from gateway.config import PlatformConfig
+    from hermes_mesh.adapter import MeshAdapter
+
+    adapter = MeshAdapter(
+        PlatformConfig(
+            extra={
+                "secret": "INSECURE_NO_AUTH",
+                "agent_name": "ada",
+                "target_session": "telegram:dm:123",
+            }
+        )
+    )
+    pr.note_sent("qid-1", "vera", action="do")
+    assert pr.check("vera")["state"] == "pending"
+
+    text = "[mesh][from:vera][to:ada][id:m-1][action:info][reply:no] unrelated, no ref"
+    request = MagicMock()
+    request.read = AsyncMock(
+        return_value=json.dumps({"from": "vera", "text": text}, sort_keys=True).encode()
+    )
+    request.headers = {"X-Mesh-Timestamp": str(time.time())}
+    asyncio.run(adapter._handle_mesh(request))
+    assert pr.check("vera")["state"] == "pending"
+
+
+def test_unmatched_or_empty_ref_clears_nothing(tmp_path):
+    """A ref that matches no pending id (or an empty ref) clears nothing."""
+    pr.note_sent("qid-1", "vera", action="do")
+    assert pr.clear_by_ref("", sender="vera") == 0
+    assert pr.clear_by_ref("not-a-pending-id", sender="vera") == 0
+    assert pr.check("vera")["state"] == "pending"
+
+
 # ---------------------------------------------------------------------------
 # three-valued: unknown never clear
 # ---------------------------------------------------------------------------
