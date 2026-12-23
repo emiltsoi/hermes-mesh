@@ -16,6 +16,7 @@ who asked, what they're responding to, and what action to take.
 - `mesh_sync` — sync one or all peer identities from a mesh-peer-registry into the local vault.
 - `mesh_publish` — publish this agent's webhook URL and Ed25519 public key to a mesh-peer-registry.
 - `mesh_health` — return mesh health and metrics summary.
+- `mesh_status` — the family roster's liveness: read-only receipt/1 probe of every registered peer (`reach`: online | no_answer | unknown; capability flags; this seat's own last receipt state).
 - `mesh_refresh_identities` — clear the identity cache.
 
 ```

@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **`mesh_status`** (WO-20261224-12) — the FAMILY roster's liveness. A read-only probe of every
+  registered peer through the existing signed receipt/1 `latest` query (no message sent, 1.5 s
+  one-shot budget, parallel, 45 s in-process cache). Per peer: `reach` = `online` | `no_answer` |
+  `unknown` (an enum string, never bool/null), a short `error` tag, the capability flags heard
+  from the same answer (`protocol`, `standing`), and this seat's own last receipt state toward
+  that peer (`my_last_state` / `my_last_age_s` — per-ASKER, not a global busy light). Provenance:
+  `checked_at`, `ttl_s`, `cached`. One peer's exception never fails the call.
+  `mesh_health` = THIS seat's counters; `mesh_status` = the FAMILY roster.
+
 ## [0.1.33] - 2026-12-19
 
 **Mesh standing: the reference tokens and the §A4 exchange budget (WO-20261218-5, SPEC rev 2

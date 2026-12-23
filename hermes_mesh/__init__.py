@@ -145,6 +145,7 @@ def register(ctx) -> None:
         handle_mesh_refresh_identities,
         handle_mesh_register,
         handle_mesh_send,
+        handle_mesh_status,
         handle_mesh_sync,
     )
 
@@ -250,6 +251,34 @@ def register(ctx) -> None:
             },
         },
         handler=_json_dump_handler(_mesh_health_with_build),
+    )
+
+    ctx.register_tool(
+        name="mesh_status",
+        toolset="mesh",
+        schema={
+            "name": "mesh_status",
+            "description": (
+                "The FAMILY roster's liveness (read-only probe; no message sent). "
+                "For every registered peer: reach = online (receipt/1 endpoint answered) | "
+                "no_answer (timeout/refused) | unknown (no receipt path or probe failed), "
+                "capability flags (protocol, standing), and this seat's own last receipt "
+                "state toward that peer (my_last_state / my_last_age_s — per-ASKER, not a "
+                "global busy light; never compare across peers). mesh_health = THIS seat's "
+                "counters; mesh_status = the FAMILY roster's liveness."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional subset of agent names to report (default: the whole roster)",
+                    },
+                },
+            },
+        },
+        handler=_json_dump_handler(handle_mesh_status),
     )
 
     ctx.register_tool(

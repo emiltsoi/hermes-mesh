@@ -1681,6 +1681,17 @@ def handle_mesh_health(args: dict | None = None, **kwargs) -> dict:
     }
 
 
+def handle_mesh_status(args: dict | None = None, **kwargs) -> dict:
+    """The family roster's liveness — read-only probe (WO-20261224-12).
+
+    mesh_health is THIS seat's counters; mesh_status is the FAMILY roster.
+    See ``hermes_mesh/status.py`` for the contract.
+    """
+    from . import status as _status
+
+    return _status.build_status(args, **kwargs)
+
+
 def handle_mesh_receipt(args: dict | None = None, **kwargs) -> dict:
     """Ask a peer for its receipt on a message this seat sent (receipt/1 §A6.3).
 
