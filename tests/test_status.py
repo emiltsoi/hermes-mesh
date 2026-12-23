@@ -4,6 +4,13 @@ Gate arms (Britney, 2026-12-24): one stub per class (answer / absent /
 timeout / refused / 404 / garbage / signing-fail), a per-peer exception that
 must not fail the call, the cached second call does not re-probe, and a names
 subset is honoured.
+
+Run: mesh_core is path-imported from the mesh-peer-registry repo where the
+registry package is not installed — a bare venv needs it on PYTHONPATH
+(15 passed with it, 14 failed without it):
+
+    PYTHONPATH=/Volumes/External/fleet/cascadeprojects/mesh-peer-registry \
+        python -m pytest tests/test_status.py -q
 """
 
 import os
