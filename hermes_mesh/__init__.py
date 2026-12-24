@@ -145,6 +145,7 @@ def register(ctx) -> None:
         handle_mesh_refresh_identities,
         handle_mesh_register,
         handle_mesh_send,
+        handle_mesh_sessions,
         handle_mesh_status,
         handle_mesh_sync,
     )
@@ -282,6 +283,36 @@ def register(ctx) -> None:
     )
 
     ctx.register_tool(
+        name="mesh_sessions",
+        toolset="mesh",
+        schema={
+            "name": "mesh_sessions",
+            "description": (
+                "Peek at a peer's doors (sessions/1) — the roster of session "
+                "names a door-owning peer requires a send to name. Read-only: "
+                "asks the peer's receipt/1 `latest` answer and sends nothing — "
+                "no message, no delivery, no receipt row. Returns {agent, "
+                "answer, doors, doorless}: answer = state|absent|unknown; "
+                "doors = the roster (name/use_when/default); doorless = true "
+                "when a present answer carries no doors, false on a roster, "
+                "null when the answer is unknown/unreachable. Call this to "
+                "choose a door before composing."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Name of the mesh peer to ask",
+                    },
+                },
+                "required": ["agent"],
+            },
+        },
+        handler=_json_dump_handler(handle_mesh_sessions),
+    )
+
+    ctx.register_tool(
         name="mesh_receipt",
         toolset="mesh",
         schema={
@@ -357,7 +388,13 @@ def register(ctx) -> None:
                 "Send a one-way message through a target Hermes gateway into "
                 "its configured platform session context. Auto-pads "
                 "[mesh][from:<self>][to:<agent>][id:<uuid>][action:<action>]"
-                "[reply:<reply>] header. Returns delivery status."
+                "[reply:<reply>] header. Returns delivery status. "
+                "A door-owning peer requires a door name: an unnamed send "
+                "answers door_required and an unknown name unknown_door — "
+                "nothing_sent: true, the doors roster and ready "
+                "session=\"<name>\" calls echoed — before any other pre-send "
+                "refusal. session=\"main\" always names the default room; "
+                "mesh_sessions(agent) peeks at the roster without sending."
             ),
             "parameters": {
                 "type": "object",
@@ -409,7 +446,7 @@ def register(ctx) -> None:
                     },
                     "session": {
                         "type": "string",
-                        "description": "Optional target session name (session-selector 0.1.8). Routes to the receiver's mapped platform session; absent = the receiver's default (target_session).",
+                        "description": "Optional target session name (session-selector 0.1.8). Routes to the receiver's mapped platform session; absent = the receiver's default (target_session). sessions/1: on a door-owning peer this is REQUIRED — name one of its doors or \"main\" (the default room); unnamed answers door_required, an unknown name unknown_door (peek first with mesh_sessions).",
                     },
                     "from_session": {
                         "type": "string",

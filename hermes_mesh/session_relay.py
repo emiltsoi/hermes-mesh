@@ -783,6 +783,49 @@ def _call_shape(**params) -> str:
     return f"mesh_send({rendered})"
 
 
+def _door_refusal(agent: str, session: "str | None", answer: dict) -> "dict | None":
+    """sessions/1 (WO-20261222-1 §A2, D1) — the FIRST pre-send refusal.
+
+    A non-empty ``doors`` roster on the peer's ``latest`` answer requires the
+    send to name a door: no ``session`` -> ``door_required``; a ``session``
+    that is no door and not the reserved ``main`` -> ``unknown_door``.
+    ``session="main"`` and a door name pass. An answer with no roster — or an
+    ``unknown`` answer — never refuses: a sender must not refuse on absence
+    (§A6). The refusal is a question with ready answers: it echoes the roster
+    and names every ready call, plus ``session="main"`` for the default room.
+    """
+    if not isinstance(answer, dict) or answer.get("answer") not in ("state", "absent"):
+        return None
+    doors = answer.get("doors")
+    if not isinstance(doors, list) or not doors:
+        return None
+    names = [
+        d.get("name")
+        for d in doors
+        if isinstance(d, dict) and isinstance(d.get("name"), str)
+    ]
+    if session == "main" or session in names:
+        return None
+    calls = " · ".join(f'session="{n}"' for n in names if n != "main")
+    hint = (
+        f'{calls} · session="main" (the default room)'
+        if calls
+        else 'session="main" (the default room)'
+    )
+    refusal = {"error": "door_required" if session is None else "unknown_door"}
+    if session is not None:
+        refusal["session"] = session
+    refusal.update(
+        {
+            "target_agent": agent,
+            "nothing_sent": True,
+            "doors": doors,
+            "hint": hint,
+        }
+    )
+    return refusal
+
+
 def handle_mesh_send(args: dict | None = None, **kwargs) -> dict:
     """§Pending-Reply compose-time view wrapper (WO-20261215-2).
 
@@ -842,6 +885,14 @@ def _handle_mesh_send_impl(
             releases the lease it names; distinct from ref, which names the
             message being answered.
         task_id: Optional task ID override (auto-generated if omitted).
+        session: Optional door name (sessions/1 §A1). A door-owning peer
+            requires it: an unnamed send answers ``door_required`` and an
+            unknown name ``unknown_door`` — both ``nothing_sent: true``, both
+            echoing the roster and ready ``session="<name>"`` calls, before any
+            other pre-send refusal. ``session="main"`` always names the
+            default room.
+        from_session: Optional originating door name — a reply copies the
+            request's from_session into its own ``session`` (§A3).
         about: Optional ``<path>@<sha256>`` — the object at a revision this
             message is about (standing/1 §A2; sent only when the peer
             advertises standing/1 on its pre-send receipt answer).
@@ -961,6 +1012,43 @@ def _handle_mesh_send_impl(
 
     task_id = task_id or str(uuid.uuid4())
 
+    # Session-selector tokens (0.1.8): validate against the envelope alphabet —
+    # argument validation, and it must precede the door check below because
+    # `session` is the value that check reads.
+    if session is not None and session != "":
+        try:
+            session = validate_envelope_token(session)
+        except ValueError as e:
+            return {"error": f"Invalid session: {e}"}
+    else:
+        session = None
+    if from_session is not None and from_session != "":
+        try:
+            from_session = validate_envelope_token(from_session)
+        except ValueError as e:
+            return {"error": f"Invalid from_session: {e}"}
+    else:
+        from_session = None
+
+    # ── receipt/1 · the pre-send `latest` query ────────────────────────────────
+    # Runs here — earlier than the standing/1 budget and the §A8 predecessor
+    # block — because the answer also carries the peer's `doors` roster
+    # (sessions/1 §A1) and the door check is the FIRST pre-send refusal (D1):
+    # after argument validation, before any budget/predecessor check.
+    from . import receipts as _receipts
+
+    _pred_answer = _receipts.query_predecessor(
+        agent, from_agent, extra=mesh_extra()
+    )
+
+    # ── sessions/1 · the door check (§A2) ──────────────────────────────────────
+    # A door-owning wife must be addressed by name: unnamed -> door_required,
+    # a name that is no door and not `main` -> unknown_door. Nothing was sent.
+    _door = _door_refusal(agent, session, _pred_answer)
+    if _door is not None:
+        _meter(action, reply, agent, task_id, "refused")
+        return _door
+
     # ── WO-20261218-5 · standing/1: the three tokens and the §A4 exchange budget ──
     # The budget check is LOCAL and runs BEFORE the §A8 receipt query and before
     # any delivery: budget 2 per (unordered pair, path) — the `path` part of
@@ -1045,16 +1133,12 @@ def _handle_mesh_send_impl(
     # (reply=end AND anchored on ref/thread AND action=info — the E-BUSY repair
     # instructs exactly that shape, and a terminable thread must always be
     # closable). An unanchored reply=end is blocked like any other send.
-    from . import receipts as _receipts
-
+    # `_pred_answer` was fetched above, ahead of the door check (D1).
     try:
         _block_max_age = _receipts.predecessor_block_max_age_s(mesh_extra())
     except ValueError as exc:
         return {"error": str(exc), "task_id": task_id}
     _terminator = reply == "end" and action == "info" and bool(ref or thread)
-    _pred_answer = _receipts.query_predecessor(
-        agent, from_agent, extra=mesh_extra()
-    )
     _predecessor = _receipts.predecessor_view(_pred_answer, agent)
     if _receipts.is_blocked(
         terminator=_terminator, answer=_pred_answer, max_age_s=_block_max_age
@@ -1181,22 +1265,6 @@ def _handle_mesh_send_impl(
             }
         claim_held = claimed.get("lease") is not None
     # ────────────────────────────────────────────────────────────────────────────
-
-    # Session-selector tokens (0.1.8): validate against the envelope alphabet.
-    if session is not None and session != "":
-        try:
-            session = validate_envelope_token(session)
-        except ValueError as e:
-            return {"error": f"Invalid session: {e}"}
-    else:
-        session = None
-    if from_session is not None and from_session != "":
-        try:
-            from_session = validate_envelope_token(from_session)
-        except ValueError as e:
-            return {"error": f"Invalid from_session: {e}"}
-    else:
-        from_session = None
 
     header = f"[mesh][v:1][from:{from_agent}][to:{agent}][id:{task_id}]"
     if session:
@@ -1731,6 +1799,45 @@ def handle_mesh_receipt(args: dict | None = None, **kwargs) -> dict:
         message_id=message_id,
         allow_loopback=_webhook_allow_loopback() or _is_local_url(target_url),
     )
+
+
+def handle_mesh_sessions(args: dict | None = None, **kwargs) -> dict:
+    """Peek at a peer's doors without sending (sessions/1 §A4).
+
+    Asks the peer's receipt/1 ``latest`` answer — the same surface a send
+    reads — and returns ``{agent, answer, doors, doorless}``: ``answer`` is the
+    receipt answer state (``state`` | ``absent`` | ``unknown``); ``doorless``
+    is ``True`` when a present answer carries no doors, ``False`` on a roster,
+    and ``None`` when the answer is ``unknown`` or unreachable. Sends nothing:
+    no message, no delivery, no receipt row.
+    """
+    merged = dict(args) if args else {}
+    merged.update(kwargs)
+    try:
+        agent = _validate_agent_name(str(merged.get("agent") or ""))
+    except ValueError as e:
+        return {"error": str(e)}
+    try:
+        from_agent = _validate_agent_name(os.getenv("MESH_AGENT_NAME", "hermes-agent"))
+    except ValueError as e:
+        return {"error": f"Invalid sender name: {e}"}
+    from . import receipts as _receipts
+
+    answer = _receipts.query_predecessor(agent, from_agent, extra=mesh_extra())
+    state = answer.get("answer", "unknown") if isinstance(answer, dict) else "unknown"
+    doors = answer.get("doors") if isinstance(answer, dict) else None
+    roster = doors if isinstance(doors, list) and doors else []
+    result = {"agent": agent, "answer": state}
+    if state in ("state", "absent"):
+        result["doors"] = roster
+        result["doorless"] = not roster
+    else:
+        result["doors"] = []
+        result["doorless"] = None
+        err = answer.get("error") if isinstance(answer, dict) else None
+        if err:
+            result["error"] = err
+    return result
 
 
 def handle_mesh_refresh_identities(args: dict | None = None, **kwargs) -> dict:

@@ -103,6 +103,14 @@ def _envelope_regex() -> re.Pattern:
 
 _MESH_ENVELOPE_RE = _envelope_regex()
 
+# sessions/1 (WO-20261222-1 §A1): a door name rides the `session` envelope
+# token, so the roster grammar is the same alphabet. `main` is reserved — it
+# always names the default room and is never a session_map key.
+_DOOR_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_DOOR_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+_DOOR_USE_WHEN_MAX = 200
+_DOOR_MAIN_USE_WHEN = "the default room"
+
 
 def check_mesh_requirements() -> bool:
     """Check if mesh adapter dependencies are available."""
@@ -257,6 +265,13 @@ class MeshAdapter(BasePlatformAdapter):
         self._session_map: dict[str, str] = dict(
             config.extra.get("session_map") or {}
         )
+        # sessions/1 (WO-20261222-1 §A1): name -> one-line advice and the named
+        # default door. The roster is derived from these at answer time — never
+        # a second, hand-kept list.
+        self._session_use_when: dict = dict(
+            config.extra.get("session_use_when") or {}
+        )
+        self._default_door = config.extra.get("default_door")
         self._agent_name: str = str(
             config.extra.get("agent_name")
             or os.getenv("MESH_AGENT_NAME", "hermes-agent")
@@ -870,6 +885,12 @@ class MeshAdapter(BasePlatformAdapter):
             # `standing: "standing/1"` here (§A6).
             if isinstance(answer, dict):
                 answer = {**answer, "standing": "standing/1"}
+                # sessions/1 §A1: the doors roster rides exactly where
+                # standing does — every dict answer to the `latest` query
+                # (state / absent / unknown). An empty roster emits no key.
+                _doors = self._doors_roster()
+                if _doors:
+                    answer["doors"] = _doors
             return web.json_response(answer, status=status)
         message_id = payload["message_id"]
         if not isinstance(message_id, str) or not message_id:
@@ -898,6 +919,52 @@ class MeshAdapter(BasePlatformAdapter):
         if count > self._receipt_rate_limit:
             return web.json_response({"error": "rate_limited"}, status=429)
         return None
+
+    def _doors_roster(self) -> list:
+        """The sessions/1 §A1 roster — derived, never a second list.
+
+        Built from ``session_map`` keys + ``session_use_when`` +
+        ``default_door``, in the seat's own map order:
+
+        * a key that fails the name grammar is dropped — it can never be
+          carried as ``session=`` anyway (S3) — as is a literal ``main``: the
+          reserved name wins and never routes by map (§A1/D3);
+        * ``use_when`` collapses to one line (any of ``\\r\\n``/``\\r``/``\\n``
+          -> space, S5) and truncates at 200 chars (S4); absent -> ``""``;
+        * ``default_door`` must name a door or ``main`` — any other value
+          (incl. absent/None/``""``, S7) is ignored and the reserved ``main``
+          default applies;
+        * the reserved ``main`` entry rides only while at least one door
+          remains: a map of only ``main`` ends empty and emits no field (S8).
+        """
+        doors: list = []
+        for name in self._session_map:
+            if (
+                not isinstance(name, str)
+                or name == "main"
+                or not _DOOR_NAME_RE.match(name)
+            ):
+                continue
+            use_when = self._session_use_when.get(name, "")
+            if not isinstance(use_when, str):
+                use_when = "" if use_when is None else str(use_when)
+            use_when = _DOOR_NEWLINE_RE.sub(" ", use_when)[:_DOOR_USE_WHEN_MAX]
+            doors.append({"name": name, "use_when": use_when, "default": False})
+        if not doors:
+            return []
+        default = self._default_door
+        named = (
+            next((d for d in doors if d["name"] == default), None)
+            if isinstance(default, str) and default
+            else None
+        )
+        if named is not None:
+            named["default"] = True
+        else:
+            doors.append(
+                {"name": "main", "use_when": _DOOR_MAIN_USE_WHEN, "default": True}
+            )
+        return doors
 
     # -- receipt/1 write sites --------------------------------------------
     def _receipt_contexts(self, event) -> list:
@@ -1259,12 +1326,17 @@ class MeshAdapter(BasePlatformAdapter):
         reply: str,
         msg_ids: list,
         ref: Optional[str] = None,
+        from_session: Optional[str] = None,
     ) -> str:
         """Render the inbound header the wife actually sees.
 
         The thread id is surfaced here on purpose: a wife can only name the thread she is
         answering if she was shown its id. With merged deliveries this carries N ids, one per
         message, and the wife names which thread she answers — the transport never guesses.
+
+        sessions/1 (§A3/B2): a door-routed message renders its door beside the
+        sender — `[from_session:<name>]` — so the reply side can READ the name
+        it answers into.
         """
         cta = ""
         if action and reply:
@@ -1279,7 +1351,8 @@ class MeshAdapter(BasePlatformAdapter):
                     cta += f" · thread={msg_ids[0]}"
         thread_tags = "".join(f" [thread:{i}]" for i in msg_ids if i)
         reply_to_tag = f" [re:{ref}]" if ref else ""
-        return f"⬡ [Mesh from:{sender}]{thread_tags}{reply_to_tag} {body_text}{cta}"
+        from_tag = f"[from_session:{from_session}]" if from_session else ""
+        return f"⬡ [Mesh from:{sender}]{from_tag}{thread_tags}{reply_to_tag} {body_text}{cta}"
 
     def _build_event(
         self,
@@ -1296,15 +1369,24 @@ class MeshAdapter(BasePlatformAdapter):
     ) -> tuple[Optional["MessageEvent"], Optional["web.Response"]]:
         """Build a MessageEvent with the correct platform source and metadata."""
         display_text = self._format_display_text(
-            sender, body_text, action, reply, [msg_id] if msg_id else [], ref
+            sender, body_text, action, reply, [msg_id] if msg_id else [], ref,
+            from_session=from_session,
         )
 
         # Session-selector routing (0.1.8): a [session:<name>] token overrides
         # the target_session when the name maps in the local session_map.
         # Absent session / unmapped name -> target_session (the default,
         # backward-compatible).
+        # sessions/1 (§A1/B1): `main` is the reserved name — it BYPASSES the
+        # session_map lookup and resolves to target_session, so a map key
+        # literally named `main` can never reroute it.
         effective_target: Optional[str] = self._target_session
-        if session:
+        if session == "main":
+            logger.info(
+                "[mesh] session=main — reserved door -> target_session (from %s)",
+                sender,
+            )
+        elif session:
             mapped = self._session_map.get(session)
             if mapped:
                 effective_target = mapped
