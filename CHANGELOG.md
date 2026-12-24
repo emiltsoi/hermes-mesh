@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.36 — 2026-12-24
+
+**Seat-activity — `active` / `last_completed` on the `latest` answer (WO-20261224-17, SPEC rev2).**
+Receipt visibility was per-asker only: `latest` answered about the asker's own last message, so a
+`turn_started` read ambiguous — "she is working mine" vs "mine is queued behind another sender's
+turn". The seat now says what it is on, whoever sent it.
+
+### Added
+
+- **`active`** — the message the seat is on: **`turn_started` beats `delivered`** — if any
+  message's LAST row state is `turn_started`, the newest of those by append order; only when
+  none exists, the newest message whose last state is `delivered`. `{message_id, from, state, at}`
+  or `null` (measured idle). A later-delivered queue item never displaces the executing turn.
+- **`last_completed`** — the newest message whose last state is `turn_completed`
+  (`turn_aborted` is not completed): `{message_id, from, at}` or `null`.
+- **`ReceiptStore.activity()`** — append-order fold over the seat's own receipt stream (per-seat
+  file; append order, never `at`; kind=dsn rows skipped).
+- **Attach** — both fields ride every dict `latest` answer beside `standing` and `doors`
+  (state and absent alike); on an `unknown` answer they are ABSENT (not measured), never null.
+  A crashed turn keeps `active` set — `active.at` is the staleness read.
+- `tests/test_activity.py` — 13 arms (AC1–AC9, AC11).
+
 ## 0.1.35 — 2026-12-24
 
 **Sessions/1 — doors for the mesh (WO-20261222-1, SPEC rev4).** A wife who routes by name
