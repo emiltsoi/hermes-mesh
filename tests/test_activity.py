@@ -104,6 +104,25 @@ class TestActivityFold:
         assert act["active"]["at"] == store.rows_for("ada", "m1")[-1]["at"]
         assert act["last_completed"] is None
 
+    def test_turn_started_beats_delivered(self, tmp_path):
+        """A1 rev 2 (gate finding): a later delivered queue item must NOT
+        displace the message the turn is executing."""
+        store = ReceiptStore(str(tmp_path))
+        store.append("ada", message_id="A", sender="kore", state="delivered")
+        store.append("ada", message_id="A", sender="kore", state="turn_started")
+        store.append("ada", message_id="B", sender="linda", state="delivered")
+        store.sync("ada")
+        act = store.activity("ada")
+        assert act["active"]["message_id"] == "A"
+        assert act["active"]["state"] == "turn_started"
+
+    def test_newest_turn_started_wins_among_them(self, tmp_path):
+        store = ReceiptStore(str(tmp_path))
+        store.append("ada", message_id="A", sender="kore", state="turn_started")
+        store.append("ada", message_id="C", sender="linda", state="turn_started")
+        store.sync("ada")
+        assert store.activity("ada")["active"]["message_id"] == "C"
+
     def test_active_delivered_state(self, tmp_path):
         """AC2: a delivered message with no turn_started is active, state delivered."""
         store = ReceiptStore(str(tmp_path))

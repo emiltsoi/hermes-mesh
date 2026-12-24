@@ -391,18 +391,24 @@ class ReceiptStore:
         """Seat-level activity (WO-20261224-17, SPEC §A1): what this seat is ON.
 
         Reads the tail index this store already keeps (caller synced):
-          active         — the newest-by-append-order message whose LAST row
-                           state is non-terminal (delivered | turn_started):
-                           {message_id, from, state, at} or None (measured idle).
+          active         — **turn_started beats delivered** (rev 2, gate finding):
+                           if any message's LAST row state is turn_started, the
+                           newest of those by append order; only when none
+                           exists, the newest message whose last state is
+                           delivered. {message_id, from, state, at} or None
+                           (measured idle). A later-delivered queue item must
+                           never displace the message the turn is executing.
           last_completed — the newest message whose last state is turn_completed:
                            {message_id, from, at} or None. turn_aborted is NOT
                            completed.
         kind=dsn rows are notifications, not inbound messages — never either
         field. A crashed turn keeps `active` set; `at` is the staleness read.
         """
-        active = None
+        active_ts = None
+        active_ts_pos = -1
+        active_del = None
+        active_del_pos = -1
         completed = None
-        active_pos = -1
         completed_pos = -1
         for mid, rows in self._by_id.items():
             if not rows:
@@ -412,10 +418,19 @@ class ReceiptStore:
                 continue
             state = last.get("state")
             pos = self._last_pos.get(mid, 0)
-            if state in _BLOCKING_STATES:
-                if pos > active_pos:
-                    active_pos = pos
-                    active = {
+            if state == "turn_started":
+                if pos > active_ts_pos:
+                    active_ts_pos = pos
+                    active_ts = {
+                        "message_id": mid,
+                        "from": last.get("sender"),
+                        "state": state,
+                        "at": last.get("at"),
+                    }
+            elif state == "delivered":
+                if pos > active_del_pos:
+                    active_del_pos = pos
+                    active_del = {
                         "message_id": mid,
                         "from": last.get("sender"),
                         "state": state,
@@ -429,6 +444,7 @@ class ReceiptStore:
                         "from": last.get("sender"),
                         "at": last.get("at"),
                     }
+        active = active_ts if active_ts is not None else active_del
         return {"active": active, "last_completed": completed}
 
     def sync(self, agent: str) -> None:
