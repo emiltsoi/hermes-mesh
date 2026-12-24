@@ -870,6 +870,16 @@ class MeshAdapter(BasePlatformAdapter):
             # `standing: "standing/1"` here (§A6).
             if isinstance(answer, dict):
                 answer = {**answer, "standing": "standing/1"}
+                # seat-activity (WO-20261224-17, SPEC §A4): the seat-level slice
+                # rides the same pre-send `latest` answer. Measured only — on an
+                # `unknown` answer the fields are ABSENT, never null (§A3).
+                if answer.get("answer") != "unknown":
+                    _act = self._receipt_store.activity(target_agent)
+                    answer = {
+                        **answer,
+                        "active": _act.get("active"),
+                        "last_completed": _act.get("last_completed"),
+                    }
             return web.json_response(answer, status=status)
         message_id = payload["message_id"]
         if not isinstance(message_id, str) or not message_id:
