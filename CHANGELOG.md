@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.37 — 2026-12-25
+
+**Local-door admission declaration (WO-20261225-8, SPEC rev7).** `MeshAdapter` now declares routed delivery to `local` beside `telegram`, and no other platform.
+
 ## 0.1.36 — 2026-12-24
 
 **Seat-activity — `active` / `last_completed` on the `latest` answer (WO-20261224-17, SPEC rev2).**

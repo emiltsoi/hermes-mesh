@@ -78,6 +78,28 @@ class TestSessionSelector:
             f"session_map routing failed: chat_id={event.source.chat_id}"
         )
 
+    def test_local_door_source_is_admitted(self):
+        from hermes_mesh.adapter import MeshAdapter
+        from gateway.config import Platform
+
+        adapter = self._make_adapter(
+            target_session="telegram:dm:default",
+            session_map={"wake": "local:dm:local-1cd6ab85"},
+        )
+        text = self._envelope(sender="linda", session="wake")
+        parsed, err = adapter._parse_envelope(text)
+        assert err is None
+        event, build_err = adapter._build_event(
+            {}, parsed["sender"], parsed["recipient"], parsed["msg_id"],
+            parsed["action"], parsed["reply"], parsed["ref"], parsed["body_text"],
+            session=parsed["session"], from_session=parsed["from_session"],
+        )
+        assert build_err is None
+        assert event is not None
+        assert event.source.chat_id == "local-1cd6ab85"
+        assert event.source.platform is Platform.LOCAL
+        assert event.source.platform in MeshAdapter.delivers_as_platforms
+
     def test_unmapped_session_falls_back_to_target_session(self):
         adapter = self._make_adapter(
             target_session="telegram:dm:default",
@@ -247,6 +269,14 @@ class TestRoutedPlatformDeclaration:
         assert isinstance(declared, (set, frozenset)), (
             f"must be a real collection; the core refuses a bare string, got {type(declared)!r}")
         assert Platform("telegram") in declared, "must name the platform the fleet actually routes to"
+
+    def test_mesh_adapter_declares_local(self):
+        from hermes_mesh.adapter import MeshAdapter
+        from gateway.config import Platform
+
+        declared = getattr(MeshAdapter, "delivers_as_platforms", None)
+        assert declared == frozenset({Platform("telegram"), Platform.LOCAL}), (
+            f"must declare exactly telegram and local, got {declared!r}")
 
     def test_the_probe_is_a_bool_not_a_throw(self):
         """A missing sentinel on the old core must read False, never raise at import."""

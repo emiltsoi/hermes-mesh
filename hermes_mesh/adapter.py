@@ -204,10 +204,10 @@ def _declared_routed_platforms() -> frozenset:
     back to the call form, and declare nothing rather than raise.
     """
     try:
-        return frozenset({Platform.TELEGRAM})
+        return frozenset({Platform.TELEGRAM, Platform.LOCAL})
     except Exception:
         try:
-            return frozenset({Platform("telegram")})
+            return frozenset({Platform("telegram"), Platform("local")})
         except Exception:
             return frozenset()
 
