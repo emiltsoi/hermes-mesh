@@ -121,6 +121,8 @@ class ReceiptStore:
         self._by_id: dict[str, list[dict]] = {}
         self._delivered_seq: list[tuple] = []
         self._newest_at = 0.0          # newest parseable `at` in this agent's file
+        self._last_pos: dict[str, int] = {}   # message_id -> append counter of its LAST row
+        self._seq = 0                          # append-order counter (drop-in seat activity)
 
     @property
     def root(self) -> Path:
@@ -300,6 +302,8 @@ class ReceiptStore:
         if not isinstance(mid, str) or not mid or state not in _STATES:
             raise ValueError("receipt row is missing message_id or a valid state")
         self._by_id.setdefault(mid, []).append(row)
+        self._seq += 1
+        self._last_pos[mid] = self._seq
         at = _parse_at(row.get("at"))
         if at is not None:
             self._newest_at = max(self._newest_at, at)
@@ -321,6 +325,8 @@ class ReceiptStore:
             self._by_id = {}
             self._delivered_seq = []
             self._newest_at = 0.0
+            self._last_pos = {}
+            self._seq = 0
         for path in files:
             name = str(path)
             offset = self._offsets.get(name, 0)
@@ -380,6 +386,50 @@ class ReceiptStore:
     def latest_rows_by_message(self, agent: str) -> dict:
         """Every indexed message's row list — the connect() reconciliation view."""
         return dict(self._by_id)
+
+    def activity(self, agent: str) -> dict:
+        """Seat-level activity (WO-20261224-17, SPEC §A1): what this seat is ON.
+
+        Reads the tail index this store already keeps (caller synced):
+          active         — the newest-by-append-order message whose LAST row
+                           state is non-terminal (delivered | turn_started):
+                           {message_id, from, state, at} or None (measured idle).
+          last_completed — the newest message whose last state is turn_completed:
+                           {message_id, from, at} or None. turn_aborted is NOT
+                           completed.
+        kind=dsn rows are notifications, not inbound messages — never either
+        field. A crashed turn keeps `active` set; `at` is the staleness read.
+        """
+        active = None
+        completed = None
+        active_pos = -1
+        completed_pos = -1
+        for mid, rows in self._by_id.items():
+            if not rows:
+                continue
+            last = rows[-1]
+            if last.get("kind") == "dsn":
+                continue
+            state = last.get("state")
+            pos = self._last_pos.get(mid, 0)
+            if state in _BLOCKING_STATES:
+                if pos > active_pos:
+                    active_pos = pos
+                    active = {
+                        "message_id": mid,
+                        "from": last.get("sender"),
+                        "state": state,
+                        "at": last.get("at"),
+                    }
+            elif state == "turn_completed":
+                if pos > completed_pos:
+                    completed_pos = pos
+                    completed = {
+                        "message_id": mid,
+                        "from": last.get("sender"),
+                        "at": last.get("at"),
+                    }
+        return {"active": active, "last_completed": completed}
 
     def sync(self, agent: str) -> None:
         self._sync(agent)
