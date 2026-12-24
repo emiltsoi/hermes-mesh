@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.35 — 2026-12-24
+
+**Sessions/1 — doors for the mesh (WO-20261222-1, SPEC rev4).** A wife who routes by name
+now *advertises* her doors on the `latest` receipt answer a sender already reads before
+every send, and a door-owning peer must be addressed by name: the refusal names the
+roster and the ready calls, so it is a question with two ready answers, not a wall.
+
+### Added
+
+- **The `doors` advert** (`adapter.py`) — the `latest` answer gains a `doors` list beside
+  `standing`, derived from `session_map` keys + `session_use_when` + `default_door` —
+  never a second list: change the map and the roster moves with it. `use_when` collapses
+  to one line and truncates at 200; a key that fails the name grammar or is literally
+  `main` is dropped; no `default_door` (or one naming neither a door nor `main`) appends
+  the reserved `{"name": "main", "use_when": "the default room", "default": true}`.
+  No doors → no `doors` key at all.
+- **The door check** (`session_relay.py`) — the FIRST pre-send refusal: after argument
+  validation and before the budget/predecessor checks and the lease claim. A send with
+  no `session` answers `door_required`; an unknown name answers `unknown_door` — both
+  `nothing_sent: true`, echoing the roster and ready `session="<name>"` calls plus
+  `session="main"` (the default room). An answer with no roster — or `unknown` — never
+  refuses (skew must not block).
+- **`main` is reserved** — always accepted, and `_build_event` bypasses the
+  `session_map` lookup for it so a map key literally named `main` still resolves to
+  `target_session`.
+- **`[from_session:<name>]` in the delivered text** — `_format_display_text` renders the
+  door a message came from beside the sender, so the reply side can read the name it
+  answers into (a reply with `session=<that name>` lands back in the same door).
+- **`mesh_sessions(agent)`** — the peek: asks the peer's `latest` answer and returns
+  `{agent, answer, doors, doorless}` (`doorless` true/false/null on present/roster/
+  unknown). Sends nothing — no message, no delivery, no receipt row.
+
 ## [0.1.34] - 2026-12-24
 
 ### Added
