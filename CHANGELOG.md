@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.38 — 2026-12-25
+
+**The finding budget counts the carried token (WO-20261225-19; protocol ruling 2026-12-25).** Under §A6 version skew a peer that does not advertise `standing/1` never receives `[finding:1]` — so a `finding=1` send to it is neither budget-gated nor counted. The budget check and both count sites now gate on the token being carried (`_eff_finding`). §A4.1: *a message without the token never counts*.
+
 ## 0.1.37 — 2026-12-25
 
 **Local-door admission declaration (WO-20261225-8, SPEC rev7).** `MeshAdapter` now declares routed delivery to `local` beside `telegram`, and no other platform.

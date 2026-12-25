@@ -1091,6 +1091,15 @@ def _handle_mesh_send_impl(
     _finding_path = _about.rpartition("@")[0] if _about else None
     _finding_key = "pair-path" if _finding_path is not None else "pair"
 
+    # §A4.1 + the 2026-12-25 protocol ruling (CONFORMANCE-GATE-20261225-diploid.md, Q1,
+    # WO-20261225-19): a message COUNTS iff it CARRIES [finding:1]. The §A6 carrier
+    # omits the token when the peer does not advertise standing/1 — so under version
+    # skew a finding request the peer never sees is neither budget-gated nor counted.
+    _advertised = (
+        _pred_answer.get("standing") if isinstance(_pred_answer, dict) else None
+    ) == "standing/1"
+    _eff_finding = _finding and _advertised
+
     _reset_raw = merged.get("finding_budget_reset")
     _reset_wo = _reset_raw.strip() if isinstance(_reset_raw, str) else ""
 
@@ -1106,7 +1115,7 @@ def _handle_mesh_send_impl(
             "[mesh_send] finding_budget_reset=%r is not a non-empty WO id — ignored",
             _reset_raw,
         )
-    if _finding:
+    if _eff_finding:
         _finding_count = _finding_budget.count_for(agent, _finding_path)
         if _finding_count >= _finding_budget.LIMIT:
             _meter(action, reply, agent, task_id, "refused")
@@ -1411,7 +1420,7 @@ def _handle_mesh_send_impl(
         # WO-20261218-5 §A4.1: UNCONFIRMED is an acceptance — the count increments
         # for a message accepted for delivery (delivered or unconfirmed, the same
         # acceptance receipt/1 uses). A hard failure/refusal never counts.
-        if _finding and error == UNCONFIRMED:
+        if _eff_finding and error == UNCONFIRMED:
             from . import finding_budget as _finding_budget
 
             _finding_budget.record_finding(agent, _finding_path)
@@ -1521,7 +1530,7 @@ def _handle_mesh_send_impl(
             logger.warning("[mesh] pending-reply note failed: %s", exc)
     # WO-20261218-5 §A4.1: a delivered finding=1 message is an accepted message —
     # the count increments here, and only here (the failed path returns above).
-    if _finding:
+    if _eff_finding:
         from . import finding_budget as _finding_budget
 
         _finding_budget.record_finding(agent, _finding_path)

@@ -111,6 +111,16 @@ def _send(tmp_path, args=None, *, kwargs=None, deliver=("dlv-1", None), pred_ans
     return result, deliver_mock
 
 
+def _send_adv(tmp_path, args=None, **kw):
+    """_send to a peer that ADVERTISES standing/1 (the §A6 carrier is on).
+
+    The §A4.1 budget counts what the wire CARRIES (ruling 2026-12-25, WO-20261225-19):
+    with the carrier off the token is omitted and nothing is counted or gated.
+    """
+    kw.setdefault("pred_answer", STANDING)
+    return _send(tmp_path, args, **kw)
+
+
 def _delivered_text(deliver_mock):
     """The padded envelope the transport was handed (the wire artifact)."""
     return deliver_mock.call_args[0][1]
@@ -145,14 +155,14 @@ def _finding(agent="cleopatra", message="a finding", **extra):
 
 
 def test_ac2_third_finding_to_same_pair_and_path_is_refused(tmp_path):
-    r1, dm1 = _send(tmp_path, _finding(message="f1", about=ABOUT))
+    r1, dm1 = _send_adv(tmp_path, _finding(message="f1", about=ABOUT))
     assert r1["status"] == "delivered"
-    r2, dm2 = _send(tmp_path, _finding(message="f2", about=ABOUT))
+    r2, dm2 = _send_adv(tmp_path, _finding(message="f2", about=ABOUT))
     assert r2["status"] == "delivered"
     dm1.assert_called_once()
     dm2.assert_called_once()
 
-    r3, dm3 = _send(tmp_path, _finding(message="f3", about=ABOUT))
+    r3, dm3 = _send_adv(tmp_path, _finding(message="f3", about=ABOUT))
     assert r3["error"] == "finding_budget_exhausted"
     assert r3["target_agent"] == "cleopatra"
     assert r3["path"] == PATH
@@ -173,10 +183,10 @@ def test_ac2_third_finding_to_same_pair_and_path_is_refused(tmp_path):
 
 def test_ac3_different_path_is_fresh(tmp_path):
     for i in (1, 2):
-        r, _ = _send(tmp_path, _finding(message=f"f{i}", about=ABOUT))
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}", about=ABOUT))
         assert r["status"] == "delivered"
     other = f"fleet/shared/scripts/y.py@{SHA}"
-    r3, dm3 = _send(tmp_path, _finding(message="f3", about=other))
+    r3, dm3 = _send_adv(tmp_path, _finding(message="f3", about=other))
     assert r3["status"] == "delivered"
     dm3.assert_called_once()
     assert _count("cleopatra", PATH) == 2
@@ -185,9 +195,9 @@ def test_ac3_different_path_is_fresh(tmp_path):
 
 def test_ac3_different_peer_is_fresh(tmp_path):
     for i in (1, 2):
-        r, _ = _send(tmp_path, _finding(message=f"f{i}", about=ABOUT))
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}", about=ABOUT))
         assert r["status"] == "delivered"
-    r3, dm3 = _send(tmp_path, _finding(agent="hotaru", message="f3", about=ABOUT))
+    r3, dm3 = _send_adv(tmp_path, _finding(agent="hotaru", message="f3", about=ABOUT))
     assert r3["status"] == "delivered"
     dm3.assert_called_once()
     assert _count("hotaru", PATH) == 1
@@ -201,9 +211,9 @@ def test_ac3_different_peer_is_fresh(tmp_path):
 
 def test_ac4_no_about_refusal_carries_key_pair(tmp_path):
     for i in (1, 2):
-        r, _ = _send(tmp_path, _finding(message=f"f{i}"))
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}"))
         assert r["status"] == "delivered"
-    r3, dm3 = _send(tmp_path, _finding(message="f3"))
+    r3, dm3 = _send_adv(tmp_path, _finding(message="f3"))
     assert r3["error"] == "finding_budget_exhausted"
     assert r3["path"] is None
     assert r3["key"] == "pair"
@@ -212,7 +222,7 @@ def test_ac4_no_about_refusal_carries_key_pair(tmp_path):
     assert r3["nothing_sent"] is True
     dm3.assert_not_called()
     # the pair key is its own key — the path budget on the same pair is untouched
-    r4, dm4 = _send(tmp_path, _finding(message="f4", about=ABOUT))
+    r4, dm4 = _send_adv(tmp_path, _finding(message="f4", about=ABOUT))
     assert r4["status"] == "delivered"
 
 
@@ -223,12 +233,12 @@ def test_ac4_no_about_refusal_carries_key_pair(tmp_path):
 
 def test_ac5_reset_recorded_zeroes_and_next_finding_accepted(tmp_path):
     for i in (1, 2):
-        r, _ = _send(tmp_path, _finding(message=f"f{i}", about=ABOUT))
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}", about=ABOUT))
         assert r["status"] == "delivered"
-    r3, _ = _send(tmp_path, _finding(message="f3", about=ABOUT))
+    r3, _ = _send_adv(tmp_path, _finding(message="f3", about=ABOUT))
     assert r3["error"] == "finding_budget_exhausted"
 
-    r4, dm4 = _send(
+    r4, dm4 = _send_adv(
         tmp_path,
         _finding(message="f4 after the WO row", about=ABOUT,
                  finding_budget_reset="WO-20261219-1"),
@@ -246,7 +256,7 @@ def test_ac5_reset_recorded_zeroes_and_next_finding_accepted(tmp_path):
     # the reset zeroed the key and the accepted reset send counted (as 1)
     assert _count("cleopatra", PATH) == 1
 
-    r5, dm5 = _send(tmp_path, _finding(message="f5", about=ABOUT))
+    r5, dm5 = _send_adv(tmp_path, _finding(message="f5", about=ABOUT))
     assert r5["status"] == "delivered"
     dm5.assert_called_once()
     assert _count("cleopatra", PATH) == 2
@@ -292,7 +302,7 @@ def test_ac6_inbound_finding_increments_the_same_count(tmp_path, monkeypatch):
 
     # the peer's 3rd direction is refused AT HER SEAT: this seat's own finding
     # to vera on the same path sees the same unordered-pair count of 2.
-    r, dm = _send(tmp_path, _finding(agent="vera", message="third direction", about=ABOUT))
+    r, dm = _send_adv(tmp_path, _finding(agent="vera", message="third direction", about=ABOUT))
     assert r["error"] == "finding_budget_exhausted"
     assert r["key"] == "pair-path"
     assert r["count"] == 2
@@ -329,7 +339,7 @@ def test_ac6_inbound_finding_without_about_keys_on_the_pair(tmp_path, monkeypatc
         resp = asyncio.run(adapter._handle_mesh(request))
         assert resp.status == 202
     assert _count("vera", None) == 2
-    r, dm = _send(tmp_path, _finding(agent="vera", message="third"))
+    r, dm = _send_adv(tmp_path, _finding(agent="vera", message="third"))
     assert r["error"] == "finding_budget_exhausted"
     assert r["key"] == "pair"
     assert r["path"] is None
@@ -378,10 +388,10 @@ def test_ac9_failed_transport_send_never_increments(tmp_path):
 
 def test_ac9_refused_send_never_increments(tmp_path):
     for i in (1, 2):
-        r, _ = _send(tmp_path, _finding(message=f"f{i}", about=ABOUT))
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}", about=ABOUT))
         assert r["status"] == "delivered"
     assert _count("cleopatra", PATH) == 2
-    r3, dm3 = _send(tmp_path, _finding(message="f3", about=ABOUT))
+    r3, dm3 = _send_adv(tmp_path, _finding(message="f3", about=ABOUT))
     assert r3["error"] == "finding_budget_exhausted"
     dm3.assert_not_called()
     # the refusal is not a count — the ledger stays at 2
@@ -392,6 +402,7 @@ def test_ac9_predecessor_refusal_never_increments(tmp_path):
     blocking = {
         "answer": "state", "state": "delivered", "reply": "yes", "age_s": 41,
         "message_id": "m1", "session": "s1", "ambiguous": False, "protocol": "receipt/1",
+        "standing": "standing/1",
     }
     r, dm = _send(tmp_path, _finding(message="f1", about=ABOUT), pred_answer=blocking)
     assert r.get("error") == "predecessor_unprocessed"
@@ -402,7 +413,7 @@ def test_ac9_predecessor_refusal_never_increments(tmp_path):
 def test_unconfirmed_delivery_counts_as_accepted(tmp_path):
     """§A4.1: the count increments for a message accepted for delivery —
     delivered OR unconfirmed (the same acceptance receipt/1 uses)."""
-    r, _ = _send(
+    r, _ = _send_adv(
         tmp_path,
         _finding(message="f1", about=ABOUT),
         deliver=(None, "unconfirmed"),
@@ -578,3 +589,59 @@ def test_mesh_send_schema_declares_the_standing_args():
     assert "about" in properties
     assert "claim" in properties
     assert "finding" in properties
+
+
+# ---------------------------------------------------------------------------
+# WO-20261225-19 — §A4.1 carried-token ruling (2026-12-25): the budget counts
+# what the wire CARRIES. Under §A6 skew (peer does not advertise standing/1)
+# the token is omitted — so the send is neither budget-gated nor counted.
+# ---------------------------------------------------------------------------
+
+
+def test_skew_finding_to_non_advertising_peer_is_not_counted(tmp_path):
+    """finding=1 to a peer that does not advertise standing/1: delivered, count 0.
+
+    Covers the three skew shapes: no `standing` key, `unknown`, another value.
+    """
+    for pred in (
+        {"answer": "unknown", "protocol": "receipt/1"},
+        {"answer": "unknown", "protocol": "receipt/1", "standing": "unknown"},
+        {"answer": "unknown", "protocol": "receipt/1", "standing": "standing/2"},
+    ):
+        r, dm = _send(tmp_path, _finding(message="skew", about=ABOUT), pred_answer=pred)
+        assert r["status"] == "delivered"
+        dm.assert_called_once()
+        assert "[finding:" not in _delivered_text(dm)  # the token is not carried
+    assert _count("cleopatra", PATH) == 0
+    assert _ledger().get("counts", []) == []
+
+
+def test_skew_finding_budget_does_not_gate_a_non_advertising_peer(tmp_path):
+    """At the limit for an advertised pair, a skew send still goes through."""
+    for i in (1, 2):
+        r, _ = _send_adv(tmp_path, _finding(message=f"f{i}", about=ABOUT))
+        assert r["status"] == "delivered"
+    assert _count("cleopatra", PATH) == 2  # at LIMIT
+
+    # carrier OFF: not gated, not counted
+    r, dm = _send(tmp_path, _finding(message="skew at the limit", about=ABOUT))
+    assert r["status"] == "delivered"
+    dm.assert_called_once()
+    assert _count("cleopatra", PATH) == 2  # unchanged
+
+    # carrier ON (advertised peer behaves as today): still refused
+    r3, dm3 = _send_adv(tmp_path, _finding(message="f3", about=ABOUT))
+    assert r3["error"] == "finding_budget_exhausted"
+    assert r3["count"] == 2
+    assert r3["nothing_sent"] is True
+    dm3.assert_not_called()
+
+    # and the unconfirmed-acceptance count is gated the same way
+    ledger_before = _count("cleopatra", PATH)
+    r4, _ = _send(
+        tmp_path,
+        _finding(message="skew unconfirmed", about=ABOUT),
+        deliver=(None, "unconfirmed"),
+    )
+    assert "error" in r4
+    assert _count("cleopatra", PATH) == ledger_before
