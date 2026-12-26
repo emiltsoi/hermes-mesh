@@ -2,9 +2,13 @@
 
 All notable changes to this project are documented here.
 
-## 0.1.38 — 2026-12-25
+## 0.1.38 — 2026-12-27
 
 **The finding budget counts the carried token (WO-20261225-19; protocol ruling 2026-12-25).** Under §A6 version skew a peer that does not advertise `standing/1` never receives `[finding:1]` — so a `finding=1` send to it is neither budget-gated nor counted. The budget check and both count sites now gate on the token being carried (`_eff_finding`). §A4.1: *a message without the token never counts*.
+
+**Identity vault delegates to the mesh_core base (WO-20261226-22).** mesh_core 0.1.14's `IdentityVault.__init__` sets `_cache_lock`, and `_load_with_cache` takes it. `_HermesIdentityVault.__init__` overrode the base without calling `super()`, so a seat on mesh_core 0.1.14 raised `AttributeError: '_HermesIdentityVault' object has no attribute '_cache_lock'` → 500 on inbound `/mesh/receive` verification. The subclass now calls `super().__init__(cache_ttl=…, cache_maxsize=…)`, and the module-level vault is constructed below the `_fleet_root()`/`_mesh_agents_root()` helpers (the base init reads the root property). Compatible with mesh_core 0.1.13 and 0.1.14.
+
+**Tests isolate the mesh vault (`MESH_VAULT_PATH`).** The autouse fixture now points `MESH_VAULT_PATH` at a temp dir, so a local pytest run can no longer write a stray `target` identity into the live vault.
 
 ## 0.1.37 — 2026-12-25
 
