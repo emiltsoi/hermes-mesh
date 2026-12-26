@@ -13,14 +13,10 @@ if _STUBS_DIR not in sys.path:
 
 
 @pytest.fixture(autouse=True)
-def _temp_hermes_home():
-    """Use a fresh HERMES_HOME for every test so local config does not pollute."""
-    orig = os.environ.get("HERMES_HOME")
+def _temp_hermes_home(monkeypatch):
+    """Use fresh HERMES_HOME and mesh vault roots for every test."""
     tmp = tempfile.mkdtemp()
-    os.environ["HERMES_HOME"] = tmp
+    monkeypatch.setenv("HERMES_HOME", tmp)
+    monkeypatch.setenv("MESH_VAULT_PATH", os.path.join(tmp, "fleet"))
     yield
-    if orig is None:
-        os.environ.pop("HERMES_HOME", None)
-    else:
-        os.environ["HERMES_HOME"] = orig
     shutil.rmtree(tmp, ignore_errors=True)
