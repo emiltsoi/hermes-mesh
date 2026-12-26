@@ -43,9 +43,14 @@ class _HermesIdentityVault(IdentityVault):
     """IdentityVault whose root follows Hermes env conventions."""
 
     def __init__(self, *, cache_ttl: float, cache_maxsize: int) -> None:
-        self._cache_ttl = cache_ttl
-        self._cache_maxsize = cache_maxsize
-        self._cache: OrderedDict[Path, tuple[float, Optional[float], Optional[dict]]] = OrderedDict()
+        # Delegate to the base so every base-owned attribute stays in step with
+        # mesh_core. mesh_core 0.1.14's _load_with_cache() takes self._cache_lock
+        # (added in the 2026-12-26 hardening); a bare override that set only
+        # _cache_ttl/_cache_maxsize/_cache left every restarted seat raising
+        # AttributeError: '_HermesIdentityVault' object has no attribute
+        # '_cache_lock' -> 500 on inbound mesh verification. The root/agents_root
+        # setters below ignore the base's assignment on purpose.
+        super().__init__(cache_ttl=cache_ttl, cache_maxsize=cache_maxsize)
 
     @property
     def root(self) -> Path:
@@ -69,15 +74,6 @@ class _HermesIdentityVault(IdentityVault):
         return _mesh_agents_root() / name / "identity.yaml"
 
 
-vault = _HermesIdentityVault(
-    cache_ttl=_IDENTITY_CACHE_TTL,
-    cache_maxsize=_IDENTITY_CACHE_MAXSIZE,
-)
-
-# Legacy module-level cache alias used by session_relay metrics.
-_IDENTITY_CACHE = vault._cache
-
-
 def _hermes_root() -> Path:
     """Return the Hermes root directory (above profiles/ if inside one)."""
     home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
@@ -99,6 +95,19 @@ def _fleet_root() -> Path:
 def _mesh_agents_root() -> Path:
     """Return the primary mesh agents directory."""
     return _fleet_root() / "mesh" / "agents"
+
+
+# Constructed after the root helpers are defined: mesh_core >= 0.1.14's
+# IdentityVault.__init__ assigns self.root / self.agents_root, whose property
+# getters call _fleet_root()/_mesh_agents_root() — at the old position (above
+# the helper defs) that raised NameError at import time.
+vault = _HermesIdentityVault(
+    cache_ttl=_IDENTITY_CACHE_TTL,
+    cache_maxsize=_IDENTITY_CACHE_MAXSIZE,
+)
+
+# Legacy module-level cache alias used by session_relay metrics.
+_IDENTITY_CACHE = vault._cache
 
 
 def _resolve_env(value: Any) -> str:
