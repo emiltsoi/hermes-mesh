@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.39 — 2026-12-27
+
+**Coalesced digest keeps the sessions/1 door (WO-20261227-3).** A door-addressed INFO message (`session=<door>`, `action=info`, `reply=no`) was coalesced and its digest went to `target_session` (main): `_flush_coalesced` built the digest via `_build_event(...)` with no session, and `build_digest` never read the pending row's `session`. Now one digest never mixes doors — only the leading run of rows sharing the first row's session is taken (a session change ends the run) and that session rides into `_build_event`. `session=main`/absent keeps target_session.
+
 ## 0.1.38 — 2026-12-27
 
 **The finding budget counts the carried token (WO-20261225-19; protocol ruling 2026-12-25).** Under §A6 version skew a peer that does not advertise `standing/1` never receives `[finding:1]` — so a `finding=1` send to it is neither budget-gated nor counted. The budget check and both count sites now gate on the token being carried (`_eff_finding`). §A4.1: *a message without the token never counts*.

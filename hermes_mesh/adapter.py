@@ -1601,6 +1601,23 @@ class MeshAdapter(BasePlatformAdapter):
             limit = n
         if self._coalesce is None:
             return
+        # sessions/1 (WO-20261227-3): a digest is delivered to the door its rows were
+        # addressed to. The pending row carries the envelope's `session`; one digest
+        # never mixes doors — only the leading run sharing the first row's session is
+        # taken (a session change ends the run; the next run flushes on the next tick).
+        # No session (None / "main") keeps the old target_session behaviour.
+        try:
+            _head = self._coalesce.pending(peer)
+        except Exception:
+            _head = []
+        _digest_session = _head[0].get("session") if _head else None
+        if limit is None and _head:
+            _run = 1
+            for _it in _head[1:]:
+                if _it.get("session") != _digest_session:
+                    break
+                _run += 1
+            limit = min(_run, self._coalesce.max_items)
         # One guard covers both producers — the 30s flush loop and the urgent path in
         # _handle_mesh: disconnect() can cancel the flusher task but not aiohttp's in-flight
         # requests, and a digest minted during shutdown strands behind the inbox sentinel.
@@ -1644,6 +1661,7 @@ class MeshAdapter(BasePlatformAdapter):
         safe_peer = "".join(c if c.isalnum() or c in "-_." else "_" for c in peer)
         event, err = self._build_event(
             {}, peer, self._agent_name, f"digest-{time.time_ns()}-{safe_peer}", "info", "no", None, body,
+            session=_digest_session,
         )
         if err or event is None:
             logger.warning("[mesh] coalesce: could not build digest event for %s", peer)
