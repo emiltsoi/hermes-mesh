@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.41 — 2026-12-30
+
+**Manifest version aligned (WO-20261230-4).** 0.1.40 bumped pyproject to 0.1.40 but left `plugin.yaml` at 0.1.39 — the loader reads the manifest, and `test_manifest_matches_package_version` failed in CI on the 0.1.40 push. 0.1.41 carries the same inbound `[ref:]` lease-reply fix with `plugin.yaml` at 0.1.41.
+
 ## 0.1.40 — 2026-12-30
 
 **Inbound `[ref:]` reply books the open-thread lease (WO-20261230-4).** A non-hermes peer that answers on a fresh thread carrying the original lease id only in `[ref:...]` left the opener's lease at `replies: 0`; when the lease expired the fleet board flagged an answered thread as `zombie thread`. The inbound adapter now calls `open_threads.touch(ref, resize_to=MESH_LEASE_RESIZE_MINUTES)` (default 120) for a non-DSN ref message and releases the lease on an inbound `reply=end` via `release_if_party_status(ref, sender)`; DSN notices are untouched. Mirrors the outbound `reply=yes` path; 6 new tests (3 red-first); suite 517 passed / 2 skipped.
