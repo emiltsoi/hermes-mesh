@@ -610,10 +610,16 @@ class MeshAdapter(BasePlatformAdapter):
         # notification, not a reply — it clears nothing.
         if not is_dsn:
             try:
+                from . import open_threads as _open_threads
                 from . import pending_replies as _pending_replies
 
                 if ref:
                     _pending_replies.clear_by_ref(ref, sender=sender)
+                    if reply == "end":
+                        _open_threads.release_if_party_status(ref, sender)
+                    else:
+                        resize = int(os.getenv("MESH_LEASE_RESIZE_MINUTES", "120"))
+                        _open_threads.touch(ref, resize_to=resize)
                 if reply == "end":
                     _pending_replies.clear_for_peer(sender)
             except Exception as exc:  # noqa: BLE001 — never break inbound delivery
