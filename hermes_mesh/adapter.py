@@ -22,6 +22,7 @@ import math
 import os
 import re
 import errno
+import socket
 import sys
 import time
 from pathlib import Path
@@ -79,6 +80,43 @@ logger = logging.getLogger(__name__)
 # in config.yaml explicitly to bind externally.
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8645
+
+# WO-20261227-6: a hot-reconcile restart tears the listener down and rebinds ~13 ms
+# later. On Darwin the exclusive bind (reuse_address=False) refuses the port while a
+# server-side TIME_WAIT socket from the listener just closed lingers (2*MSL = 30 s)
+# even though nobody is listening — the connect then failed and the platform stayed
+# dark until the reconnect watcher's ~30 s retry. With no live listener on the port,
+# retry the same exclusive bind under ONE bounded deadline (no SO_REUSEADDR: the
+# Darwin flag stays strict, no double-bind risk). A live listener still fails fast.
+BIND_RETRY_DEADLINE_S = 35.0  # > macOS 2*MSL (30 s)
+BIND_RETRY_INTERVAL_S = 0.5
+_IS_DARWIN = sys.platform == "darwin"  # the exclusive-bind platform (test seam)
+
+
+def _bind_probe_host(host: Optional[str]) -> str:
+    """The loopback address that reaches *host*'s wildcard listener when one is live."""
+    if host in (None, "", "0.0.0.0"):
+        return "127.0.0.1"
+    if host in ("::", "[::]"):
+        return "::1"
+    return host
+
+
+def _has_live_listener(host: Optional[str], port: int) -> bool:
+    """Blocking probe: does anything accept connections on host:port?
+
+    ConnectionRefused = nobody listens, so an EADDRINUSE there is the closed
+    listener's TIME_WAIT and worth waiting out. Any other failure (timeout,
+    unroutable) counts as live so an ambiguous probe keeps the fail-fast path.
+    """
+    try:
+        with socket.create_connection((_bind_probe_host(host), port), timeout=1.0):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError:
+        return True
+
 
 def _envelope_regex() -> re.Pattern:
     """Return the mesh envelope regex, with optional version field.
@@ -355,6 +393,51 @@ class MeshAdapter(BasePlatformAdapter):
         self._receipt_rate_limit = int(_rrl)
         self._receipt_rate_buckets: Dict[str, tuple[int, float]] = {}
 
+    async def _start_site(self):
+        """Start the mesh TCPSite; on Darwin wait out the closed listener's TIME_WAIT.
+
+        WO-20261227-6: a hot-reconcile restart disconnects and reconnects within
+        milliseconds. The Darwin exclusive bind keeps refusing the port while a
+        server-side TIME_WAIT socket from the listener just closed lingers —
+        2*MSL = 30 s — though nobody is listening. Live listener -> fail fast, as
+        before. No listener -> retry the same exclusive bind (no SO_REUSEADDR, no
+        double-bind risk) until the bounded deadline, then re-raise the last error.
+        """
+        reuse = False if _IS_DARWIN else None
+        site = web.TCPSite(self._runner, self._host, self._port, reuse_address=reuse)
+        try:
+            await site.start()
+            return site
+        except OSError as exc:
+            if not _IS_DARWIN or exc.errno != errno.EADDRINUSE:
+                raise
+            if await asyncio.to_thread(_has_live_listener, self._host, self._port):
+                raise
+            deadline = time.monotonic() + BIND_RETRY_DEADLINE_S
+            last = exc
+            while True:
+                try:
+                    # aiohttp registers a site before binding: drop the dead one from the runner
+                    await site.stop()
+                except Exception:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise last
+                await asyncio.sleep(BIND_RETRY_INTERVAL_S)
+                site = web.TCPSite(self._runner, self._host, self._port, reuse_address=reuse)
+                try:
+                    await site.start()
+                except OSError as exc2:
+                    if exc2.errno != errno.EADDRINUSE:
+                        raise
+                    last = exc2
+                    continue
+                logger.info(
+                    "[mesh] bound %s:%d after an EADDRINUSE retry (TIME_WAIT from the closed listener)",
+                    self._host or "all interfaces", self._port,
+                )
+                return site
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # A reconnect reopens the flush path that disconnect() closed.
         self._closing = False
@@ -384,14 +467,8 @@ class MeshAdapter(BasePlatformAdapter):
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
-        site = web.TCPSite(
-            self._runner,
-            self._host,
-            self._port,
-            reuse_address=False if sys.platform == "darwin" else None,
-        )
         try:
-            await site.start()
+            await self._start_site()
         except OSError as exc:
             if exc.errno not in {
                 errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.EACCES, errno.EPERM
