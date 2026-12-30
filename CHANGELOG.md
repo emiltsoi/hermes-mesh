@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.42 — 2026-12-31
+
+**Darwin hot-reconcile EADDRINUSE — bounded bind retry (WO-20261227-6).** A gateway platform-reconcile restart (`restart=['mesh']`) disconnects and reconnects the mesh listener within ~13 ms. On macOS the exclusive bind (`reuse_address=False`) refuses the port while a server-side TIME_WAIT socket from the listener just closed lingers (2*MSL = 30 s) although nobody is listening — the connect then failed (`Could not bind 0.0.0.0:8845 EADDRINUSE` → `mesh failed to connect`) and the platform stayed dark until the reconnect watcher's ~30 s retry. `MeshAdapter._start_site()` now probes the port: a live listener still fails fast exactly as before; when nobody listens it retries the same exclusive bind (no SO_REUSEADDR; the Darwin flag stays strict) under one bounded deadline (35 s > 2*MSL). 6 new tests; suite 523 passed 2 skipped.
+
 ## 0.1.41 — 2026-12-30
 
 **Manifest version aligned (WO-20261230-4).** 0.1.40 bumped pyproject to 0.1.40 but left `plugin.yaml` at 0.1.39 — the loader reads the manifest, and `test_manifest_matches_package_version` failed in CI on the 0.1.40 push. 0.1.41 carries the same inbound `[ref:]` lease-reply fix with `plugin.yaml` at 0.1.41.
